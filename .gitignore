@@ -1,0 +1,14 @@
+# Rust build artifacts
+/target/
+
+# Local runtime vault, staging & generated user reports
+/fortress_data/
+/dist/
+*.quar
+*.fortress_clean_tmp
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
