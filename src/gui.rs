@@ -4,6 +4,7 @@ use crate::models::{
     DriveInfo, DriveScanSummary, FileAnalysisReport, LedgerActionState, QuarantineEntry,
     ReplaceabilityTier, SignatureStatus, ThreatVerdict,
 };
+use crate::platform::{av_engine_label, default_scan_hint, is_protected_system_mount, open_in_file_manager};
 use crate::report::export_reports;
 use crate::sanitizer::{replace_with_clean_file, sanitize_file, VaultManager};
 use crate::theme::{
@@ -107,7 +108,7 @@ impl FortressDesktopApp {
             .iter()
             .find(|d| d.is_isolated || d.is_external_candidate)
             .map(|d| d.root_path.clone())
-            .unwrap_or_else(|| "E:\\".to_string());
+            .unwrap_or_else(|| default_scan_hint().to_string());
 
         Self {
             isolation,
@@ -160,13 +161,22 @@ impl FortressDesktopApp {
             return;
         }
 
-        // Automatically isolate the target drive if it isn't C:\ before scanning!
-        if let Some(first_ch) = path_str.chars().next() {
-            if path_str.chars().nth(1) == Some(':')
-                && !first_ch.eq_ignore_ascii_case(&IsolationManager::system_drive_letter())
-            {
-                let _ = self.isolation.isolate_drive(first_ch);
-                self.cached_drives = self.isolation.get_drives_snapshot();
+        // Automatically isolate the target drive/mount if it isn't a protected system volume!
+        let matching_mount = self
+            .cached_drives
+            .iter()
+            .find(|d| !d.is_system_drive && path_str.starts_with(&d.mount_id))
+            .map(|d| d.mount_id.clone());
+        if let Some(mount_id) = matching_mount {
+            let _ = self.isolation.isolate_mount(&mount_id);
+            self.cached_drives = self.isolation.get_drives_snapshot();
+        } else if let Some(first_ch) = path_str.chars().next() {
+            if path_str.chars().nth(1) == Some(':') {
+                let candidate = format!("{}:\\", first_ch.to_ascii_uppercase());
+                if !is_protected_system_mount(&candidate) {
+                    let _ = self.isolation.isolate_mount(&candidate);
+                    self.cached_drives = self.isolation.get_drives_snapshot();
+                }
             }
         }
 
@@ -427,19 +437,20 @@ impl FortressDesktopApp {
         ui.add_space(12.0);
 
         // Protection Architecture Callout Banner
+        let defense_summary = if cfg!(target_os = "linux") {
+            "1. Blocage binaire direct (y compris logiciels embarqués / AppImage sur SSD)  •  \
+             2. Interception <35 ms des scripts & chargeurs (sh, bash, python, node, wine, ld-linux)  •  \
+             3. Remontage noyau noexec (en root) & neutralisation autorun.inf/autorun.sh"
+        } else {
+            "1. Blocage binaire direct (y compris logiciels embarqués constructeurs ex: Samsung Portable SSD)  •  \
+             2. Interception <35 ms des scripts (PowerShell, CMD, VBS, LNK, Regedit, Rundll32)  •  \
+             3. Verrouillage SRP Windows & neutralisation autorun.inf"
+        };
         sub_card_frame(with_alpha(ACCENT_CYAN, 95), Color32::from_rgb(13, 25, 46)).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 status_pill(ui, "Triple Défense Active", ACCENT_CYAN, true);
-                ui.label(
-                    RichText::new(
-                        "1. Blocage binaire direct (y compris logiciels embarqués constructeurs ex: Samsung Portable SSD)  •  \
-                         2. Interception <35 ms des scripts (PowerShell, CMD, VBS, LNK, Regedit, Rundll32)  •  \
-                         3. Verrouillage SRP Windows & neutralisation autorun.inf",
-                    )
-                    .size(12.0)
-                    .color(TEXT_SECONDARY),
-                );
+                ui.label(RichText::new(defense_summary).size(12.0).color(TEXT_SECONDARY));
             });
         });
 
@@ -516,13 +527,13 @@ impl FortressDesktopApp {
                                             STATUS_DANGER,
                                             true,
                                         );
-                                    } else if d.letter == IsolationManager::system_drive_letter() {
-                                        status_pill(
-                                            ui,
-                                            "Système Windows Protégé",
-                                            STATUS_SAFE,
-                                            true,
-                                        );
+                                    } else if d.is_system_drive {
+                                        let sys_label = if cfg!(target_os = "linux") {
+                                            "Volume Système Linux"
+                                        } else {
+                                            "Système Windows Protégé"
+                                        };
+                                        status_pill(ui, sys_label, STATUS_SAFE, true);
                                     } else {
                                         status_pill(
                                             ui,
@@ -577,20 +588,20 @@ impl FortressDesktopApp {
                                         scan_to_start = Some(d.root_path.clone());
                                     }
 
-                                    if d.letter != IsolationManager::system_drive_letter() {
+                                    if !d.is_system_drive {
                                         if d.is_isolated {
                                             if action_button(
                                                 ui,
                                                 "Déverrouiller",
                                                 ButtonVariant::Subtle,
                                             ) {
-                                                self.isolation.unlock_drive(d.letter);
+                                                self.isolation.unlock_mount(&d.mount_id);
                                                 self.cached_drives =
                                                     self.isolation.get_drives_snapshot();
                                                 self.push_toast(
                                                     format!(
-                                                        "Lecteur {}:\\ déverrouillé temporairement pour cette session.",
-                                                        d.letter
+                                                        "Volume {} déverrouillé temporairement pour cette session.",
+                                                        d.mount_id
                                                     ),
                                                     STATUS_WARN,
                                                 );
@@ -600,15 +611,15 @@ impl FortressDesktopApp {
                                             "Isoler maintenant",
                                             ButtonVariant::CrimsonDanger,
                                         ) {
-                                            if let Err(e) = self.isolation.isolate_drive(d.letter) {
+                                            if let Err(e) = self.isolation.isolate_mount(&d.mount_id) {
                                                 self.push_toast(e, STATUS_DANGER);
                                             } else {
                                                 self.cached_drives =
                                                     self.isolation.get_drives_snapshot();
                                                 self.push_toast(
                                                     format!(
-                                                        "Lecteur {}:\\ isolé : exécution de programmes et scripts bloquée.",
-                                                        d.letter
+                                                        "Volume {} isolé : exécution de programmes et scripts bloquée.",
+                                                        d.mount_id
                                                     ),
                                                     STATUS_DANGER,
                                                 );
@@ -710,7 +721,7 @@ impl FortressDesktopApp {
                 let resp = ui.add_sized(
                     Vec2::new(340.0, 29.0),
                     egui::TextEdit::singleline(&mut self.scan_target_input)
-                        .hint_text("Ex: E:\\ ou chemin d'un dossier / fichier..."),
+                        .hint_text(format!("Ex: {} ou chemin d'un dossier / fichier...", default_scan_hint())),
                 );
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     let target = self.scan_target_input.clone();
@@ -736,7 +747,7 @@ impl FortressDesktopApp {
 
                 ui.add_space(6.0);
                 toggle_switch(ui, &mut self.scan_use_defender, "defender_cli_toggle");
-                ui.label(RichText::new("Diagnostic Defender").size(12.5).color(TEXT_SECONDARY));
+                ui.label(RichText::new(av_engine_label()).size(12.5).color(TEXT_SECONDARY));
 
                 ui.add_space(8.0);
                 if prog.running {
@@ -805,9 +816,10 @@ impl FortressDesktopApp {
                             .strong(),
                     );
                     ui.label(
-                        RichText::new(
-                            "Sélectionnez un support isolé (ex: E:\\) ou un dossier ci-dessus pour inspecter chaque fichier sans aucun risque d'exécution.",
-                        )
+                        RichText::new(format!(
+                            "Sélectionnez un support isolé (ex: {}) ou un dossier ci-dessus pour inspecter chaque fichier sans aucun risque d'exécution.",
+                            default_scan_hint()
+                        ))
                         .color(TEXT_SECONDARY),
                     );
                     ui.add_space(28.0);
@@ -1799,9 +1811,7 @@ impl FortressDesktopApp {
                     "Ouvrir le dossier fortress_data",
                     ButtonVariant::Subtle,
                 ) {
-                    let _ = std::process::Command::new("explorer.exe")
-                        .arg(&self.vault.data_dir)
-                        .spawn();
+                    open_in_file_manager(&self.vault.data_dir);
                 }
             });
         });
@@ -1811,22 +1821,32 @@ impl FortressDesktopApp {
         card_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                status_pill(ui, "v1.0.0", ACCENT_CYAN, false);
+                status_pill(ui, "v1.1.0", ACCENT_CYAN, false);
                 status_pill(ui, "Licence MIT", STATUS_SAFE, false);
+                status_pill(
+                    ui,
+                    if cfg!(target_os = "linux") {
+                        "Linux x86_64"
+                    } else {
+                        "Windows x64"
+                    },
+                    STATUS_PURPLE,
+                    false,
+                );
             });
             ui.add_space(8.0);
             ui.label(
-                RichText::new("Notes de version — 1.0.0")
+                RichText::new("Notes de version — 1.1.0")
                     .size(14.5)
                     .strong(),
             );
             ui.label(
                 RichText::new(
-                    "- Interface bureau Windows native (eframe / egui) et mode ligne de commande intégré.\n\
-                     - Détection du bus USB matériel (IOCTL_STORAGE_QUERY_PROPERTY) et isolation par défaut des supports externes.\n\
-                     - Blocage d'exécution (< 35 ms) des binaires, utilitaires constructeurs embarqués et scripts ciblant un lecteur isolé.\n\
-                     - Inspection PE (goblin), vérification Authenticode / CatRoot, détection d'altération type Floxif, analyse .ZIP en mémoire et flux NTFS ADS.\n\
-                     - Assainissement chirurgical (.zip, .lnk + dossiers masqués, scripts / .reg, overlays PE) et remplacement via binaires signés locaux ou WinGet.",
+                    "- Support natif Linux (x86_64, X11 & Wayland) en complément de Windows (x64).\n\
+                     - Détection des bus USB/SD/SSD via sysfs sous Linux et IOCTL_STORAGE_QUERY_PROPERTY sous Windows.\n\
+                     - Isolation active Linux : sentinelle /proc (SIGSTOP/SIGKILL < 35 ms), blocage sh/bash/python/wine/ld-linux et remontage noyau noexec en root.\n\
+                     - Analyse des binaires ELF Linux (segments W+X, usurpation d'extension, indicateurs LD_PRELOAD/memfd_create) et assainissement chirurgical des scripts .sh / .desktop.\n\
+                     - Intégration optionnelle ClamAV (clamscan) sous Linux et Microsoft Defender sous Windows.",
                 )
                 .size(12.5)
                 .color(TEXT_SECONDARY),
@@ -1894,7 +1914,7 @@ impl eframe::App for FortressDesktopApp {
                                 .color(Color32::WHITE),
                         );
                         ui.label(
-                            RichText::new("v1.0.0")
+                            RichText::new("v1.1.0")
                                 .size(11.0)
                                 .color(TEXT_MUTED),
                         );
@@ -2153,7 +2173,7 @@ pub fn run_native_desktop_gui(
 ) -> Result<(), String> {
     let icon = build_app_icon();
     let viewport = egui::ViewportBuilder::default()
-        .with_title("USB Fortress v1.0.0 — Bouclier d'Isolation & Assainissement Forensique")
+        .with_title("USB Fortress v1.1.0 — Isolation & Assainissement Forensique")
         .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([960.0, 620.0])
         .with_icon(Arc::new(icon));
@@ -2171,7 +2191,7 @@ pub fn run_native_desktop_gui(
     );
 
     iso_for_cleanup.stop_and_cleanup();
-    IsolationManager::cleanup_all_srp_policies();
+    IsolationManager::cleanup_all_os_locks();
 
     res.map_err(|e| format!("Erreur d'affichage fenêtre native Windows : {e}"))
 }

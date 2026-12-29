@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=USB Fortress
+Comment=Isolation des supports USB externes, blocage d'execution et assainissement de fichiers
+Exec=usb_fortress
+Icon=security-high
+Terminal=false
+Categories=System;Security;Utility;
+Keywords=usb;security;antivirus;forensics;isolation;

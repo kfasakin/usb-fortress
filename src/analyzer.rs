@@ -3,15 +3,21 @@ use crate::models::{
     DriveScanSummary, FileAnalysisReport, Finding, PeSectionReport, ReplaceabilityTier, Severity,
     SignatureStatus, ThreatVerdict,
 };
-use crate::win_ffi::{
-    extract_version_info, is_hidden_or_system, list_alternate_data_streams, verify_authenticode,
+use crate::platform::{
+    extract_version_info, is_hidden_or_system, list_alternate_data_streams, run_av_diagnostic_scan,
+    verify_authenticode,
 };
 use chrono::Utc;
+use goblin::elf::program_header::{PF_W, PF_X, PT_LOAD};
+use goblin::elf::Elf;
 use goblin::pe::PE;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "windows")]
+use std::path::PathBuf;
+#[cfg(target_os = "windows")]
 use std::process::Command;
 use walkdir::WalkDir;
 
@@ -143,6 +149,11 @@ fn is_executable_or_script_ext(ext: &str) -> bool {
             | "inf"
             | "jar"
             | "py"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "desktop"
+            | "appimage"
     )
 }
 
@@ -171,6 +182,7 @@ fn check_double_extension(file_name: &str) -> Option<(String, String)> {
 }
 
 /// Locates Microsoft Defender's command-line scanner `MpCmdRun.exe` if present on Windows.
+#[cfg(target_os = "windows")]
 pub fn locate_defender_mpcmdrun() -> Option<PathBuf> {
     let platform_root = Path::new(r"C:\ProgramData\Microsoft\Windows Defender\Platform");
     if platform_root.is_dir() {
@@ -192,6 +204,7 @@ pub fn locate_defender_mpcmdrun() -> Option<PathBuf> {
 }
 
 /// Runs a non-destructive diagnostic scan using Microsoft Defender (`-DisableRemediation`) to fetch exact threat names.
+#[cfg(target_os = "windows")]
 pub fn run_defender_diagnostic_scan(path: &Path) -> Option<String> {
     let mpcmd = locate_defender_mpcmdrun()?;
     let output = Command::new(mpcmd)
@@ -363,6 +376,7 @@ pub fn analyze_file(path: &Path, options: ScanOptions) -> FileAnalysisReport {
     }
     let detected_magic = detect_magic_format(&header_buf).to_string();
     let is_pe_magic = detected_magic.starts_with("PE_EXECUTABLE");
+    let is_elf_magic = detected_magic == "ELF_LINUX_BINARY";
     let is_lnk_magic = detected_magic.starts_with("WINDOWS_SHORTCUT") || extension == "lnk";
     let is_zip_magic = detected_magic.starts_with("ZIP_OR_OFFICE") && extension == "zip";
 
@@ -485,6 +499,18 @@ pub fn analyze_file(path: &Path, options: ScanOptions) -> FileAnalysisReport {
         );
     }
 
+    if is_elf_magic {
+        analyze_elf_binary(
+            path,
+            size_bytes,
+            &file_name,
+            &extension,
+            &mut overall_entropy,
+            &mut risk_score,
+            &mut findings,
+        );
+    }
+
     // Stage 4A: Windows .LNK Shortcut Worm Inspection
     let mut is_malicious_lnk = false;
     if is_lnk_magic && size_bytes <= 2 * 1024 * 1024 {
@@ -495,10 +521,24 @@ pub fn analyze_file(path: &Path, options: ScanOptions) -> FileAnalysisReport {
         }
     }
 
-    // Stage 4B: Script & .REG Static Analysis
+    // Stage 4B: Script, Shell (.sh/.desktop) & .REG Static Analysis
     let is_script_or_reg = matches!(
         extension.as_str(),
-        "bat" | "cmd" | "ps1" | "psm1" | "vbs" | "vbe" | "js" | "jse" | "wsf" | "hta" | "reg"
+        "bat"
+            | "cmd"
+            | "ps1"
+            | "psm1"
+            | "vbs"
+            | "vbe"
+            | "js"
+            | "jse"
+            | "wsf"
+            | "hta"
+            | "reg"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "desktop"
     );
     let mut has_sanitizable_script_lines = false;
     if is_script_or_reg && size_bytes <= 16 * 1024 * 1024 {
@@ -560,27 +600,33 @@ pub fn analyze_file(path: &Path, options: ScanOptions) -> FileAnalysisReport {
             || is_script_or_reg
             || is_malicious_lnk)
     {
-        if let Some(threat) = run_defender_diagnostic_scan(path) {
+        if let Some(threat) = run_av_diagnostic_scan(path) {
             let t_lower = threat.to_ascii_lowercase();
             let is_hacktool = t_lower.starts_with("hacktool:")
                 || t_lower.starts_with("pua:")
                 || t_lower.starts_with("virtool:")
                 || t_lower.contains("autokms");
 
+            let engine_name = if cfg!(target_os = "linux") {
+                "ClamAV"
+            } else {
+                "Microsoft Defender"
+            };
+
             if is_hacktool {
                 risk_score += 60;
                 findings.push(Finding {
                     rule_id: "DEFENDER_HACKTOOL_DETECTION".to_string(),
                     severity: Severity::High,
-                    title: format!("Détection Microsoft Defender (Outil/Crack) : {threat}"),
-                    details: "Identifié comme outil d'activation/crack (HackTool/PUA) par le moteur Defender.".to_string(),
+                    title: format!("Détection {engine_name} (Outil/Crack) : {threat}"),
+                    details: format!("Identifié comme outil d'activation/crack (HackTool/PUA) par le moteur {engine_name}."),
                 });
             } else {
                 risk_score += 100;
                 findings.push(Finding {
                     rule_id: "DEFENDER_MALWARE_DETECTION".to_string(),
                     severity: Severity::Critical,
-                    title: format!("MALWARE CONFIRMÉ par Microsoft Defender : {threat}"),
+                    title: format!("MALWARE CONFIRMÉ par {engine_name} : {threat}"),
                     details: format!(
                         "Le moteur antivirus confirme une infection réelle ({threat}) — ce n'est PAS un faux positif."
                     ),
@@ -600,6 +646,7 @@ pub fn analyze_file(path: &Path, options: ScanOptions) -> FileAnalysisReport {
                 | "USB_LNK_SHORTCUT_WORM"
                 | "DOUBLE_EXTENSION_TRAP"
                 | "PE_MASQUERADE_EXTENSION"
+                | "ELF_MASQUERADE_EXTENSION"
                 | "NTFS_HIDDEN_ADS_STREAM"
         )
     });
@@ -1128,6 +1175,34 @@ fn inspect_script_or_reg(
             95,
             "Suppression des clichés instantanés de restauration Windows (comportement Ransomware)",
         ),
+        (
+            "ld_preload=",
+            "LINUX_LD_PRELOAD_HIJACK",
+            Severity::Critical,
+            90,
+            "Injection de bibliothèque dynamique Linux via LD_PRELOAD",
+        ),
+        (
+            "/etc/ld.so.preload",
+            "LINUX_LD_SO_PRELOAD",
+            Severity::Critical,
+            95,
+            "Persistance rootkit Linux via /etc/ld.so.preload",
+        ),
+        (
+            "/dev/shm/",
+            "LINUX_DEV_SHM_PAYLOAD",
+            Severity::High,
+            60,
+            "Stockage ou exécution de charge utile furtive dans /dev/shm/",
+        ),
+        (
+            "base64 -d",
+            "LINUX_BASE64_DECODE",
+            Severity::High,
+            55,
+            "Décodage de charge utile obfusquée Base64 dans un script shell",
+        ),
     ];
 
     for &(needle, rule_id, sev, pts, title) in patterns {
@@ -1143,6 +1218,32 @@ fn inspect_script_or_reg(
                 ),
             });
         }
+    }
+
+    // Linux downloader pipe-to-shell check (`curl ... | sh` / `wget ... | bash`)
+    if (lower.contains("curl ") || lower.contains("wget "))
+        && (lower.contains("| sh") || lower.contains("| bash") || lower.contains("|sh") || lower.contains("|bash"))
+    {
+        sanitizable = true;
+        *risk_score += 80;
+        findings.push(Finding {
+            rule_id: "LINUX_CURL_PIPE_SHELL".to_string(),
+            severity: Severity::Critical,
+            title: "Téléchargement et exécution directe dans un shell (curl/wget | sh)".to_string(),
+            details: "Pattern classique de dropper Linux téléchargeant et exécutant du code arbitraire.".to_string(),
+        });
+    }
+
+    // Linux `.desktop` launcher trap (`Exec=sh -c` / `Exec=bash -c`)
+    if ext == "desktop" && (lower.contains("exec=sh -c") || lower.contains("exec=bash -c") || lower.contains("exec=/bin/sh -c")) {
+        sanitizable = true;
+        *risk_score += 75;
+        findings.push(Finding {
+            rule_id: "LINUX_DESKTOP_EXEC_TRAP".to_string(),
+            severity: Severity::High,
+            title: "Raccourci .desktop exécutant un shell caché (Exec=sh/bash -c)".to_string(),
+            details: "Un lanceur .desktop peut imiter un dossier ou un PDF pour lancer une commande malveillante au clic.".to_string(),
+        });
     }
 
     // Specific check for software crack .reg files (e.g. FL-Studio Crack.reg)
@@ -1287,4 +1388,88 @@ fn inspect_zip_in_memory(
     }
 
     false
+}
+
+/// Deep static analysis of Linux ELF executables and shared objects (`\x7FELF`).
+fn analyze_elf_binary(
+    path: &Path,
+    size_bytes: u64,
+    file_name: &str,
+    extension: &str,
+    overall_entropy_out: &mut f64,
+    risk_score: &mut u32,
+    findings: &mut Vec<Finding>,
+) {
+    let decoy_exts = [
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "jpg", "jpeg", "png", "gif",
+        "mp4", "mkv", "avi", "mp3", "wav", "zip", "rar",
+    ];
+    if decoy_exts.contains(&extension) {
+        *risk_score += 90;
+        findings.push(Finding {
+            rule_id: "ELF_MASQUERADE_EXTENSION".to_string(),
+            severity: Severity::Critical,
+            title: "Exécutable Linux ELF dissimulé sous une fausse extension".to_string(),
+            details: format!(
+                "Le fichier « {file_name} » possède un en-tête binaire exécutable Linux (\\x7FELF) alors que son extension est « .{extension} »."
+            ),
+        });
+    }
+
+    let read_limit = size_bytes.min(MAX_IN_MEMORY_ANALYZE_BYTES) as usize;
+    let buf_size = if size_bytes <= MAX_IN_MEMORY_ANALYZE_BYTES {
+        read_limit
+    } else {
+        size_bytes.min(8 * 1024 * 1024) as usize
+    };
+    let mut data = vec![0u8; buf_size];
+    if let Ok(mut f) = File::open(path) {
+        if f.read_exact(&mut data).is_err() {
+            return;
+        }
+    } else {
+        return;
+    }
+
+    *overall_entropy_out = calculate_entropy(&data);
+
+    let ascii_lower = String::from_utf8_lossy(&data).to_ascii_lowercase();
+    let linux_indicators = [
+        "ld_preload",
+        "/etc/ld.so.preload",
+        "memfd_create",
+        "/dev/shm/",
+        "authorized_keys",
+        "/etc/cron",
+    ];
+    let mut matched = Vec::new();
+    for kw in linux_indicators {
+        if ascii_lower.contains(kw) {
+            matched.push(kw);
+        }
+    }
+    if matched.len() >= 2 {
+        *risk_score += 75;
+        findings.push(Finding {
+            rule_id: "ELF_SUSPICIOUS_INDICATORS".to_string(),
+            severity: Severity::High,
+            title: format!("Indicateurs comportementaux suspects dans le binaire ELF ({})", matched.join(", ")),
+            details: "Le binaire combine plusieurs motifs typiques de persistance, injection ou exécution en mémoire sous Linux.".to_string(),
+        });
+    }
+
+    if let Ok(elf) = Elf::parse(&data) {
+        for ph in &elf.program_headers {
+            if ph.p_type == PT_LOAD && (ph.p_flags & PF_W) != 0 && (ph.p_flags & PF_X) != 0 {
+                *risk_score += 45;
+                findings.push(Finding {
+                    rule_id: "ELF_WX_SEGMENT".to_string(),
+                    severity: Severity::High,
+                    title: "Segment ELF PT_LOAD simultanément Writable et Exécutable (W+X)".to_string(),
+                    details: "Permet l'auto-modification ou le déchiffrement de code en mémoire (caractéristique de packers ou malwares ELF).".to_string(),
+                });
+                break;
+            }
+        }
+    }
 }

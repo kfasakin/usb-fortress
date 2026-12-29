@@ -3,9 +3,10 @@ use crate::models::{
     FileAnalysisReport, LedgerActionState, QuarantineEntry, ReplaceOutcome, SanitizeOutcome,
     SignatureStatus, ThreatVerdict,
 };
-use crate::win_ffi::{
-    clear_hidden_system_readonly_attributes, is_hidden_or_system, list_alternate_data_streams,
-    remove_alternate_data_stream, verify_authenticode,
+use crate::platform::{
+    clear_hidden_system_readonly_attributes, is_hidden_or_system, is_trusted_local_donor,
+    list_alternate_data_streams, remove_alternate_data_stream, trusted_local_donor_dirs,
+    verify_authenticode,
 };
 use chrono::Utc;
 use goblin::pe::PE;
@@ -13,6 +14,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "windows")]
 use std::process::Command;
 use std::sync::Mutex;
 use uuid::Uuid;
@@ -436,10 +438,10 @@ pub fn sanitize_file(path: &Path, vault: &VaultManager) -> SanitizeOutcome {
         return sanitize_zip_archive(path, &report, vault, details);
     }
 
-    // Case 4: Script / .REG / autorun.inf Surgical Disinfection
+    // Case 4: Script / Shell / .desktop / .REG / autorun.inf Surgical Disinfection
     if matches!(
         report.extension.as_str(),
-        "reg" | "bat" | "cmd" | "ps1" | "psm1" | "vbs" | "js" | "inf"
+        "reg" | "bat" | "cmd" | "ps1" | "psm1" | "vbs" | "js" | "inf" | "sh" | "bash" | "zsh" | "desktop"
     ) && !report.findings.is_empty()
     {
         return sanitize_script_or_reg_file(path, &report, vault, details);
@@ -784,6 +786,13 @@ fn sanitize_script_or_reg_file(
         "vssadmin delete shadows",
         "open=",
         "shellexecute=",
+        "ld_preload=",
+        "/etc/ld.so.preload",
+        "/dev/shm/",
+        "base64 -d",
+        "exec=sh -c",
+        "exec=bash -c",
+        "exec=/bin/sh -c",
     ];
 
     let mut sanitized_lines = Vec::new();
@@ -802,7 +811,14 @@ fn sanitize_script_or_reg_file(
                 || lower.contains("image-line");
         }
 
-        let is_bad_line = in_dangerous_reg_section && !trimmed.is_empty()
+        let is_curl_pipe = (lower.contains("curl ") || lower.contains("wget "))
+            && (lower.contains("| sh")
+                || lower.contains("| bash")
+                || lower.contains("|sh")
+                || lower.contains("|bash"));
+
+        let is_bad_line = (in_dangerous_reg_section && !trimmed.is_empty())
+            || is_curl_pipe
             || dangerous_tokens.iter().any(|tok| lower.contains(tok));
 
         if is_bad_line && !trimmed.starts_with(';') && !lower.starts_with("rem ") && !trimmed.starts_with('#') {
@@ -813,7 +829,11 @@ fn sanitize_script_or_reg_file(
         }
     }
 
-    let final_text = sanitized_lines.join("\r\n") + "\r\n";
+    let final_text = if matches!(report.extension.as_str(), "sh" | "bash" | "zsh" | "desktop") {
+        sanitized_lines.join("\n") + "\n"
+    } else {
+        sanitized_lines.join("\r\n") + "\r\n"
+    };
     let _ = clear_hidden_system_readonly_attributes(path);
     if let Err(e) = fs::write(path, final_text.as_bytes()) {
         return SanitizeOutcome {
@@ -1137,6 +1157,7 @@ pub fn replace_with_clean_file(
     }
 
     // Strategy 3: Official Verified Package Download via Microsoft WinGet (`winget download --id ...`)
+    #[cfg(target_os = "windows")]
     if let Some(ref winget_id) = software_info.winget_id {
         let dl_folder = vault
             .staging_dir
@@ -1242,13 +1263,13 @@ pub fn replace_with_clean_file(
     }
 }
 
-/// Searches `C:\Program Files` and `C:\Program Files (x86)` (up to depth 4) for an exact filename match
-/// that possesses an intact, trusted Authenticode digital signature (`SignatureStatus::ValidSigned`).
+/// Searches trusted system directories for an exact filename match
+/// verified via Authenticode (`ValidSigned`) on Windows or root-owned non-world-writable permissions on Linux.
 pub fn find_verified_local_signed_donor(
     candidate_filenames: &[String],
     avoid_sha256: Option<&str>,
 ) -> Option<PathBuf> {
-    let roots = [r"C:\Program Files", r"C:\Program Files (x86)"];
+    let roots = trusted_local_donor_dirs();
     let lower_targets: Vec<String> = candidate_filenames
         .iter()
         .map(|s| s.to_ascii_lowercase())
@@ -1274,8 +1295,7 @@ pub fn find_verified_local_signed_donor(
             }
 
             let candidate = entry.path();
-            // Must pass cryptographic Authenticode signature check!
-            if verify_authenticode(candidate) != SignatureStatus::ValidSigned {
+            if !is_trusted_local_donor(candidate) {
                 continue;
             }
             if let Some(bad_sha) = avoid_sha256 {

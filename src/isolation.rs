@@ -1,20 +1,21 @@
 use crate::models::{BlockedExecutionEvent, DriveInfo};
-use crate::win_ffi::{
-    clear_hidden_system_readonly_attributes, enumerate_drives, list_running_processes,
-    suspend_and_terminate_process,
+use crate::platform::{
+    apply_os_volume_lock, cleanup_all_os_locks, clear_hidden_system_readonly_attributes,
+    enumerate_drives, is_protected_system_mount, list_running_processes, normalize_mount_id,
+    remove_os_volume_lock, strip_execute_bits, suspend_and_terminate_process,
 };
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Exhaustive list of Windows script hosts, loaders, installers, and runtime interpreters
-/// that must NEVER execute scripts, DLLs, MSI packages, or registry payloads from an isolated drive.
+/// Cross-platform list of script hosts, loaders, installers, and runtime interpreters
+/// that must NEVER execute scripts, binaries, DLLs, or payloads from an isolated volume.
 const INTERPRETER_AND_LOADER_EXES: &[&str] = &[
+    // Windows interpreters & LOLBins
     "cmd.exe",
     "powershell.exe",
     "pwsh.exe",
@@ -50,18 +51,42 @@ const INTERPRETER_AND_LOADER_EXES: &[&str] = &[
     "bash.exe",
     "wsl.exe",
     "autohotkey.exe",
+    // Linux shells, runtimes, Wine & dynamic loaders
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "fish",
+    "python",
+    "python3",
+    "perl",
+    "ruby",
+    "php",
+    "node",
+    "deno",
+    "bun",
+    "pwsh",
+    "wine",
+    "wine64",
+    "wine-preloader",
+    "wine64-preloader",
+    "java",
+    "env",
+    "ld-linux-x86-64.so.2",
+    "ld-linux.so.2",
+    "flatpak",
 ];
 
-/// Processes allowed to inspect files on isolated drives passively (our own PID + Defender engine).
-const TRUSTED_SCANNER_EXES: &[&str] = &["mpcmdrun.exe", "msmpeng.exe"];
+/// Processes allowed to inspect files on isolated drives passively (our own PID + AV CLI engines).
+const TRUSTED_SCANNER_EXES: &[&str] = &["mpcmdrun.exe", "msmpeng.exe", "clamscan", "clamd"];
 
 #[derive(Debug)]
 pub struct IsolationState {
     pub auto_isolate_external: bool,
     pub guard_active: bool,
-    pub isolated_drives: HashSet<char>,
-    pub manually_unlocked_drives: HashSet<char>,
-    pub srp_applied_drives: HashSet<char>,
+    pub isolated_mounts: HashSet<String>,
+    pub manually_unlocked_mounts: HashSet<String>,
+    pub os_locked_mounts: HashSet<String>,
     pub neutralized_autoruns: Vec<String>,
     pub blocked_events: Vec<BlockedExecutionEvent>,
 }
@@ -71,9 +96,9 @@ impl Default for IsolationState {
         Self {
             auto_isolate_external: true,
             guard_active: false,
-            isolated_drives: HashSet::new(),
-            manually_unlocked_drives: HashSet::new(),
-            srp_applied_drives: HashSet::new(),
+            isolated_mounts: HashSet::new(),
+            manually_unlocked_mounts: HashSet::new(),
+            os_locked_mounts: HashSet::new(),
             neutralized_autoruns: Vec::new(),
             blocked_events: Vec::new(),
         }
@@ -95,155 +120,62 @@ impl IsolationManager {
         }
     }
 
-    pub fn system_drive_letter() -> char {
-        std::env::var("SystemDrive")
-            .ok()
-            .and_then(|s| s.chars().next())
-            .unwrap_or('C')
-            .to_ascii_uppercase()
+    pub fn cleanup_all_os_locks() {
+        cleanup_all_os_locks();
     }
 
-    /// Deterministically generates a unique GUID key per drive letter for Windows SRP policies
-    fn srp_guid_for_drive(letter: char) -> String {
-        let hex_byte = format!("{:02X}", letter.to_ascii_uppercase() as u8);
-        format!("{{5F555342-464F-5254-5245-5353000000{hex_byte}}}")
-    }
-
-    fn apply_srp_disallow_policy(letter: char) -> bool {
-        let letter = letter.to_ascii_uppercase();
-        let guid = Self::srp_guid_for_drive(letter);
-        let base_key = r"HKCU\Software\Policies\Microsoft\Windows\Safer\CodeIdentifiers";
-        let rule_key = format!(r"{base_key}\0\Paths\{guid}");
-        let drive_target = format!(r"{letter}:\");
-
-        // Ensure TransparentEnabled is set so Windows SRP checks executables & scripts
-        let _ = Command::new("reg")
-            .args([
-                "add",
-                base_key,
-                "/v",
-                "TransparentEnabled",
-                "/t",
-                "REG_DWORD",
-                "/d",
-                "1",
-                "/f",
-            ])
-            .output();
-
-        let _ = Command::new("reg")
-            .args([
-                "add",
-                &rule_key,
-                "/v",
-                "Description",
-                "/t",
-                "REG_SZ",
-                "/d",
-                "USB_FORTRESS_ISOLATION_LOCK",
-                "/f",
-            ])
-            .output();
-
-        let _ = Command::new("reg")
-            .args([
-                "add",
-                &rule_key,
-                "/v",
-                "SaferFlags",
-                "/t",
-                "REG_DWORD",
-                "/d",
-                "0",
-                "/f",
-            ])
-            .output();
-
-        if let Ok(out) = Command::new("reg")
-            .args([
-                "add",
-                &rule_key,
-                "/v",
-                "ItemData",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &drive_target,
-                "/f",
-            ])
-            .output()
-        {
-            return out.status.success();
-        }
-        false
-    }
-
-    fn remove_srp_disallow_policy(letter: char) {
-        let guid = Self::srp_guid_for_drive(letter.to_ascii_uppercase());
-        let rule_key = format!(
-            r"HKCU\Software\Policies\Microsoft\Windows\Safer\CodeIdentifiers\0\Paths\{guid}"
-        );
-        let _ = Command::new("reg")
-            .args(["delete", &rule_key, "/f"])
-            .output();
-    }
-
-    pub fn cleanup_all_srp_policies() {
-        for b in b'A'..=b'Z' {
-            Self::remove_srp_disallow_policy(b as char);
-        }
-    }
-
-    /// Defangs `autorun.inf` at the root of an isolated volume so Windows Explorer never triggers auto-handlers.
-    fn neutralize_autorun_on_drive(letter: char) -> Option<String> {
-        let root = format!(r"{}:\", letter.to_ascii_uppercase());
-        let autorun_path = Path::new(&root).join("autorun.inf");
-        if autorun_path.exists() && autorun_path.is_file() {
-            let _ = clear_hidden_system_readonly_attributes(&autorun_path);
-            let safe_renamed = Path::new(&root).join("autorun.inf.BLOQUE_PAR_USB_FORTRESS.txt");
-            if std::fs::rename(&autorun_path, &safe_renamed).is_ok() {
-                return Some(safe_renamed.display().to_string());
+    /// Defangs `autorun.inf`, `autorun.sh`, and `.autorun` at the root of an isolated volume.
+    fn neutralize_autorun_on_mount(mount_id: &str) -> Vec<String> {
+        let mut neutralized = Vec::new();
+        let root = Path::new(mount_id);
+        for candidate in ["autorun.inf", "autorun.sh", ".autorun"] {
+            let p = root.join(candidate);
+            if p.exists() && p.is_file() {
+                let _ = clear_hidden_system_readonly_attributes(&p);
+                let _ = strip_execute_bits(&p);
+                let safe_name = format!("{candidate}.BLOQUE_PAR_USB_FORTRESS.txt");
+                let safe_renamed = root.join(safe_name);
+                if std::fs::rename(&p, &safe_renamed).is_ok() {
+                    neutralized.push(safe_renamed.display().to_string());
+                }
             }
         }
-        None
+        neutralized
     }
 
-    /// Isolates a specific drive letter (blocks all binary, vendor tool, and script execution from it).
-    pub fn isolate_drive(&self, letter: char) -> Result<(), String> {
-        let letter = letter.to_ascii_uppercase();
-        if !letter.is_ascii_alphabetic() {
-            return Err("Lettre de lecteur invalide.".to_string());
-        }
-        if letter == Self::system_drive_letter() {
+    /// Isolates a volume (`"E"`, `"E:\\"` on Windows, `"/media/user/T7"` on Linux).
+    pub fn isolate_mount(&self, raw_mount: &str) -> Result<String, String> {
+        let mount_id = normalize_mount_id(raw_mount)?;
+        if is_protected_system_mount(&mount_id) {
             return Err(format!(
-                "Sécurité : impossible d'isoler le lecteur système Windows ({letter}:\\)."
+                "Sécurité : impossible d'isoler un volume système protégé ({mount_id})."
             ));
         }
 
-        let srp_ok = Self::apply_srp_disallow_policy(letter);
-        let autorun_note = Self::neutralize_autorun_on_drive(letter);
+        let os_lock_ok = apply_os_volume_lock(&mount_id);
+        let autorun_notes = Self::neutralize_autorun_on_mount(&mount_id);
 
         if let Ok(mut st) = self.state.lock() {
-            st.manually_unlocked_drives.remove(&letter);
-            st.isolated_drives.insert(letter);
-            if srp_ok {
-                st.srp_applied_drives.insert(letter);
+            st.manually_unlocked_mounts.remove(&mount_id);
+            st.isolated_mounts.insert(mount_id.clone());
+            if os_lock_ok {
+                st.os_locked_mounts.insert(mount_id.clone());
             }
-            if let Some(note) = autorun_note {
-                st.neutralized_autoruns.push(note);
-            }
+            st.neutralized_autoruns.extend(autorun_notes);
         }
-        Ok(())
+        Ok(mount_id)
     }
 
-    /// Unlocks an isolated drive letter (restores execution rights on that drive).
-    pub fn unlock_drive(&self, letter: char) {
-        let letter = letter.to_ascii_uppercase();
-        Self::remove_srp_disallow_policy(letter);
+    /// Unlocks an isolated volume (restores execution rights on that mount for the current session).
+    pub fn unlock_mount(&self, raw_mount: &str) {
+        let Ok(mount_id) = normalize_mount_id(raw_mount) else {
+            return;
+        };
+        remove_os_volume_lock(&mount_id);
         if let Ok(mut st) = self.state.lock() {
-            st.isolated_drives.remove(&letter);
-            st.srp_applied_drives.remove(&letter);
-            st.manually_unlocked_drives.insert(letter);
+            st.isolated_mounts.remove(&mount_id);
+            st.os_locked_mounts.remove(&mount_id);
+            st.manually_unlocked_mounts.insert(mount_id);
         }
     }
 
@@ -257,45 +189,46 @@ impl IsolationManager {
     }
 
     pub fn get_drives_snapshot(&self) -> Vec<DriveInfo> {
-        let isolated: Vec<char> = self
+        let isolated: Vec<String> = self
             .state
             .lock()
-            .map(|s| s.isolated_drives.iter().copied().collect())
+            .map(|s| s.isolated_mounts.iter().cloned().collect())
             .unwrap_or_default();
         enumerate_drives(&isolated)
     }
 
-    /// Scans mounted drives once and automatically isolates any external/USB drive
+    /// Scans mounted volumes once and automatically isolates any external/USB drive
     /// unless manually unlocked during this session.
     pub fn sync_drives_once(&self) {
         let current_drives = enumerate_drives(&[]);
         let mut to_lock = Vec::new();
 
         if let Ok(mut st) = self.state.lock() {
-            // Remove drives that were physically unplugged from manual unlock cache
-            // so re-plugging a USB drive ALWAYS re-isolates it automatically by default!
-            let mounted_set: HashSet<char> = current_drives.iter().map(|d| d.letter).collect();
-            st.manually_unlocked_drives
-                .retain(|c| mounted_set.contains(c));
+            // Forget manually unlocked mounts that were physically unplugged
+            // so re-plugging always re-isolates them automatically by default.
+            let mounted_set: HashSet<String> =
+                current_drives.iter().map(|d| d.mount_id.clone()).collect();
+            st.manually_unlocked_mounts
+                .retain(|m| mounted_set.contains(m));
 
             if st.auto_isolate_external {
                 for d in &current_drives {
                     if d.is_external_candidate
-                        && !st.isolated_drives.contains(&d.letter)
-                        && !st.manually_unlocked_drives.contains(&d.letter)
+                        && !st.isolated_mounts.contains(&d.mount_id)
+                        && !st.manually_unlocked_mounts.contains(&d.mount_id)
                     {
-                        to_lock.push(d.letter);
+                        to_lock.push(d.mount_id.clone());
                     }
                 }
             }
         }
 
-        for letter in to_lock {
-            let _ = self.isolate_drive(letter);
+        for mount_id in to_lock {
+            let _ = self.isolate_mount(&mount_id);
         }
     }
 
-    /// Starts the real-time execution blocker and USB drive plug-and-play isolation threads.
+    /// Starts the real-time execution blocker and hot-plug isolation monitor threads.
     pub fn start_background_guard(&self) {
         self.stop_flag.store(false, Ordering::SeqCst);
         self.sync_drives_once();
@@ -316,11 +249,9 @@ impl IsolationManager {
             let mut recently_logged_pids: HashMap<u32, Instant> = HashMap::new();
 
             while !stop_ref.load(Ordering::Relaxed) {
-                let isolated: Vec<char> = {
-                    match state_ref.lock() {
-                        Ok(st) => st.isolated_drives.iter().copied().collect(),
-                        Err(_) => Vec::new(),
-                    }
+                let isolated: Vec<String> = match state_ref.lock() {
+                    Ok(st) => st.isolated_mounts.iter().cloned().collect(),
+                    Err(_) => Vec::new(),
                 };
 
                 if !isolated.is_empty() {
@@ -341,7 +272,7 @@ impl IsolationManager {
                         let img = p.full_image_path.clone().unwrap_or_default();
                         let cmd = p.command_line.clone().unwrap_or_default();
 
-                        if let Some((drive_char, reason)) =
+                        if let Some((mount_id, reason)) =
                             check_process_violates_isolation(&exe_lower, &img, &cmd, &isolated)
                         {
                             let kill_res = suspend_and_terminate_process(p.pid);
@@ -359,13 +290,13 @@ impl IsolationManager {
                                         img
                                     },
                                     command_line: cmd,
-                                    isolated_drive: format!("{drive_char}:\\"),
+                                    isolated_drive: mount_id.clone(),
                                     reason_fr: reason,
                                     terminated,
                                 };
                                 eprintln!(
-                                    "[BOUCLIER USB FORTRESS] EXECUTION BLOQUEE sur {}:\\ -> {} (PID {}) | {}",
-                                    drive_char, ev.process_name, ev.pid, ev.reason_fr
+                                    "[BOUCLIER USB FORTRESS] EXECUTION BLOQUEE sur {} -> {} (PID {}) | {}",
+                                    mount_id, ev.process_name, ev.pid, ev.reason_fr
                                 );
                                 if let Ok(mut st) = state_ref.lock() {
                                     st.blocked_events.insert(0, ev);
@@ -395,38 +326,36 @@ impl IsolationManager {
                 let mut newly_detected = Vec::new();
 
                 if let Ok(mut st) = mgr_state.lock() {
-                    let mounted_set: HashSet<char> =
-                        current_drives.iter().map(|d| d.letter).collect();
-                    st.manually_unlocked_drives
-                        .retain(|c| mounted_set.contains(c));
+                    let mounted_set: HashSet<String> =
+                        current_drives.iter().map(|d| d.mount_id.clone()).collect();
+                    st.manually_unlocked_mounts
+                        .retain(|m| mounted_set.contains(m));
 
                     if st.auto_isolate_external {
                         for d in &current_drives {
                             if d.is_external_candidate
-                                && !st.isolated_drives.contains(&d.letter)
-                                && !st.manually_unlocked_drives.contains(&d.letter)
+                                && !st.isolated_mounts.contains(&d.mount_id)
+                                && !st.manually_unlocked_mounts.contains(&d.mount_id)
                             {
-                                newly_detected.push(d.letter);
+                                newly_detected.push(d.mount_id.clone());
                             }
                         }
                     }
                 }
 
-                for letter in newly_detected {
-                    let srp_ok = Self::apply_srp_disallow_policy(letter);
-                    let autorun_note = Self::neutralize_autorun_on_drive(letter);
+                for mount_id in newly_detected {
+                    let os_lock_ok = apply_os_volume_lock(&mount_id);
+                    let autorun_notes = Self::neutralize_autorun_on_mount(&mount_id);
                     if let Ok(mut st) = mgr_state.lock() {
-                        st.isolated_drives.insert(letter);
-                        if srp_ok {
-                            st.srp_applied_drives.insert(letter);
+                        st.isolated_mounts.insert(mount_id.clone());
+                        if os_lock_ok {
+                            st.os_locked_mounts.insert(mount_id.clone());
                         }
-                        if let Some(note) = autorun_note {
-                            st.neutralized_autoruns.push(note);
-                        }
+                        st.neutralized_autoruns.extend(autorun_notes);
                     }
                     eprintln!(
-                        "[BOUCLIER USB FORTRESS] Nouveau support externe detecte ({}:\\) -> ISOLE AUTOMATIQUEMENT PAR DEFAUT.",
-                        letter
+                        "[BOUCLIER USB FORTRESS] Nouveau support externe detecte ({}) -> ISOLE AUTOMATIQUEMENT PAR DEFAUT.",
+                        mount_id
                     );
                 }
 
@@ -437,13 +366,13 @@ impl IsolationManager {
 
     pub fn stop_and_cleanup(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
-        let drives_to_clean: Vec<char> = self
+        let mounts_to_clean: Vec<String> = self
             .state
             .lock()
-            .map(|st| st.srp_applied_drives.iter().copied().collect())
+            .map(|st| st.os_locked_mounts.iter().cloned().collect())
             .unwrap_or_default();
-        for letter in drives_to_clean {
-            Self::remove_srp_disallow_policy(letter);
+        for mount_id in mounts_to_clean {
+            remove_os_volume_lock(&mount_id);
         }
     }
 }
@@ -454,67 +383,159 @@ impl Drop for IsolationManager {
     }
 }
 
-/// Pure function (unit-testable!) determining whether a running process violates drive isolation.
+fn is_vendor_tool_path(path_upper: &str) -> bool {
+    path_upper.contains("SAMSUNG")
+        || path_upper.contains("SANDISK")
+        || path_upper.contains("WD ")
+        || path_upper.contains("SEAGATE")
+        || path_upper.contains("TOSHIBA")
+}
+
+/// Checks if a Windows drive path (`E:\`) is directly executed or referenced in a command line.
+fn matches_windows_drive(
+    exe_name_lower: &str,
+    img_upper_bs: &str,
+    cmd_upper_bs: &str,
+    letter: char,
+) -> Option<String> {
+    let prefix_std = format!("{letter}:\\");
+    let prefix_unc = format!("\\\\?\\{letter}:\\");
+    let prefix_nt = format!("\\??\\{letter}:\\");
+
+    if img_upper_bs.starts_with(&prefix_std)
+        || img_upper_bs.starts_with(&prefix_unc)
+        || img_upper_bs.starts_with(&prefix_nt)
+    {
+        return Some(if is_vendor_tool_path(img_upper_bs) {
+            format!(
+                "Logiciel embarqué du support bloqué ({exe_name_lower}) sur le lecteur isolé {letter}:\\"
+            )
+        } else {
+            format!("Exécution directe d'un programme bloquée depuis le lecteur isolé {letter}:\\")
+        });
+    }
+
+    if INTERPRETER_AND_LOADER_EXES.contains(&exe_name_lower)
+        && path_referenced_in_cmdline_win(cmd_upper_bs, letter)
+    {
+        return Some(format!(
+            "Exécution de script / charge utile via '{exe_name_lower}' ciblant le lecteur isolé {letter}:\\ bloquée"
+        ));
+    }
+
+    None
+}
+
+/// Checks boundary-aware POSIX path containment (e.g., `/media/usb/a` matches `/media/usb`,
+/// whereas `/media/usb2/a` does NOT match `/media/usb`).
+pub fn posix_path_starts_with_mount(candidate: &str, mount_path: &str) -> bool {
+    if mount_path == "/" {
+        return candidate.starts_with('/');
+    }
+    let m = mount_path.trim_end_matches('/');
+    if candidate == m {
+        return true;
+    }
+    if let Some(rest) = candidate.strip_prefix(m) {
+        return rest.starts_with('/');
+    }
+    false
+}
+
+/// Checks if a POSIX command line references a mounted volume path with strict path boundaries.
+pub fn posix_mount_referenced_in_cmdline(cmdline: &str, mount_path: &str) -> bool {
+    let m = mount_path.trim_end_matches('/');
+    if m.is_empty() || m == "/" {
+        return false;
+    }
+    for (idx, _) in cmdline.match_indices(m) {
+        let prev_ok = if idx == 0 {
+            true
+        } else {
+            matches!(
+                cmdline.as_bytes()[idx - 1],
+                b' ' | b'"' | b'\'' | b'=' | b':' | b';' | b'&' | b'|'
+            )
+        };
+        let after_idx = idx + m.len();
+        let next_ok = if after_idx >= cmdline.len() {
+            true
+        } else {
+            matches!(
+                cmdline.as_bytes()[after_idx],
+                b'/' | b' ' | b'"' | b'\'' | b';' | b'&' | b'|' | b')'
+            )
+        };
+        if prev_ok && next_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pure function (unit-testable on both Windows and Linux!) determining whether a running process
+/// violates drive/mount isolation.
 pub fn check_process_violates_isolation(
     exe_name_lower: &str,
     full_image_path: &str,
     command_line: &str,
-    isolated_drives: &[char],
-) -> Option<(char, String)> {
-    let img_norm = full_image_path.replace('/', "\\").to_ascii_uppercase();
-    let cmd_norm = command_line.replace('/', "\\").to_ascii_uppercase();
+    isolated_mounts: &[String],
+) -> Option<(String, String)> {
+    let img_upper_bs = full_image_path.replace('/', "\\").to_ascii_uppercase();
+    let cmd_upper_bs = command_line.replace('/', "\\").to_ascii_uppercase();
 
-    for &raw_letter in isolated_drives {
-        let letter = raw_letter.to_ascii_uppercase();
-        let prefix_std = format!("{letter}:\\");
-        let prefix_unc = format!("\\\\?\\{letter}:\\");
-        let prefix_nt = format!("\\??\\{letter}:\\");
+    for mount_raw in isolated_mounts {
+        let mount_id = normalize_mount_id(mount_raw).unwrap_or_else(|_| mount_raw.clone());
+        let bytes = mount_id.as_bytes();
 
-        // 1. Direct execution of ANY binary located on the isolated drive
-        // (including vendor embedded tools like SamsungPortableSSD_Setup_Win_1.0.exe!)
-        if img_norm.starts_with(&prefix_std)
-            || img_norm.starts_with(&prefix_unc)
-            || img_norm.starts_with(&prefix_nt)
-        {
-            let reason = if img_norm.contains("SAMSUNG")
-                || img_norm.contains("SANDISK")
-                || img_norm.contains("WD")
-                || img_norm.contains("SEAGATE")
-                || img_norm.contains("TOSHIBA")
+        // Windows drive letter mount (e.g. "E:\")
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let letter = (bytes[0] as char).to_ascii_uppercase();
+            if let Some(reason) =
+                matches_windows_drive(exe_name_lower, &img_upper_bs, &cmd_upper_bs, letter)
             {
-                format!(
-                    "Logiciel embarqué du support bloqué ({}) sur le lecteur isolé {letter}:\\",
-                    exe_name_lower
-                )
-            } else {
-                format!(
-                    "Exécution directe d'un programme bloquée depuis le lecteur isolé {letter}:\\"
-                )
-            };
-            return Some((letter, reason));
+                return Some((mount_id, reason));
+            }
+            continue;
         }
 
-        // 2. Execution of any script, DLL, MSI, HTA, REG, or payload on the isolated drive via a system interpreter/loader
-        if INTERPRETER_AND_LOADER_EXES.contains(&exe_name_lower) && path_referenced_in_cmdline(&cmd_norm, letter) {
-            return Some((
-                letter,
-                format!(
-                    "Exécution de script / charge utile via '{}' ciblant le lecteur isolé {letter}:\\ bloquée",
-                    exe_name_lower
-                ),
-            ));
+        // Linux / POSIX mount point (e.g. "/media/user/T7_Touch")
+        if mount_id.starts_with('/') {
+            let img_posix = full_image_path.replace('\\', "/");
+            if posix_path_starts_with_mount(&img_posix, &mount_id) {
+                let reason = if is_vendor_tool_path(&img_posix.to_ascii_uppercase()) {
+                    format!(
+                        "Logiciel embarqué du support bloqué ({exe_name_lower}) sur le volume isolé {mount_id}"
+                    )
+                } else {
+                    format!(
+                        "Exécution directe d'un programme bloquée depuis le volume isolé {mount_id}"
+                    )
+                };
+                return Some((mount_id, reason));
+            }
+
+            if INTERPRETER_AND_LOADER_EXES.contains(&exe_name_lower)
+                && posix_mount_referenced_in_cmdline(command_line, &mount_id)
+            {
+                return Some((
+                    mount_id.clone(),
+                    format!(
+                        "Exécution de script / charge utile via '{exe_name_lower}' ciblant le volume isolé {mount_id} bloquée"
+                    ),
+                ));
+            }
         }
     }
     None
 }
 
-/// Checks if a command line references `X:\` or `X:` as a path token.
-pub fn path_referenced_in_cmdline(cmd_upper_backslash: &str, drive_letter_upper: char) -> bool {
+/// Checks if a Windows command line references `X:\` or `X:` as a path token.
+pub fn path_referenced_in_cmdline_win(cmd_upper_backslash: &str, drive_letter_upper: char) -> bool {
     let needle_slash = format!("{drive_letter_upper}:\\");
     if cmd_upper_backslash.contains(&needle_slash) {
         return true;
     }
-    // Also catch bare `E:` at word boundary (e.g. `cmd /c E: &&autorun.bat`)
     let needle_colon = format!("{drive_letter_upper}:");
     for (idx, _) in cmd_upper_backslash.match_indices(&needle_colon) {
         let prev_ok = if idx == 0 {

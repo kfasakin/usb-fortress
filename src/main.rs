@@ -1,13 +1,17 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 pub mod analyzer;
 pub mod catalog;
 pub mod gui;
 pub mod isolation;
+#[cfg(target_os = "linux")]
+pub mod linux_os;
 pub mod models;
+pub mod platform;
 pub mod report;
 pub mod sanitizer;
 pub mod theme;
+#[cfg(target_os = "windows")]
 pub mod win_ffi;
 
 #[cfg(test)]
@@ -17,12 +21,14 @@ use crate::analyzer::{analyze_file, scan_directory_or_drive, ScanOptions};
 use crate::gui::run_native_desktop_gui;
 use crate::isolation::IsolationManager;
 use crate::models::{LedgerActionState, ThreatVerdict};
+use crate::platform::{is_protected_system_mount, normalize_mount_id};
 use crate::report::export_reports;
 use crate::sanitizer::{replace_with_clean_file, sanitize_file, VaultManager};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(target_os = "windows")]
 #[link(name = "kernel32")]
 extern "system" {
     fn SetConsoleCtrlHandler(
@@ -33,16 +39,16 @@ extern "system" {
     fn GetStdHandle(n_std_handle: u32) -> isize;
 }
 
+#[cfg(target_os = "windows")]
 unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
-    IsolationManager::cleanup_all_srp_policies();
+    IsolationManager::cleanup_all_os_locks();
     std::process::exit(0);
 }
 
-/// When compiled as a native Windows GUI app (`windows_subsystem = "windows"`),
-/// attaches to the parent terminal ONLY when invoked with CLI arguments and no stdout pipe is already redirected.
+#[cfg(target_os = "windows")]
 fn attach_parent_console_if_cli() {
     if std::env::args_os().len() > 1 {
-        const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // -11i32 as u32
+        const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
         const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
         unsafe {
             let h_out = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -53,11 +59,22 @@ fn attach_parent_console_if_cli() {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
+fn attach_parent_console_if_cli() {}
+
+fn setup_signal_handlers() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+    }
+    IsolationManager::cleanup_all_os_locks();
+}
+
 #[derive(Parser)]
 #[command(
     name = "usb_fortress",
-    version = "1.0.0",
-    about = "Application bureau Windows native en Rust : isolation par defaut des supports USB externes, blocage d'execution (programmes, outils SSD embarques, scripts), analyse forensique, assainissement chirurgical et remplacement par fichiers sains."
+    version = "1.1.0",
+    about = "Outil natif Windows & Linux en Rust : isolation par defaut des supports USB externes, blocage d'execution (programmes, outils SSD embarques, scripts), analyse forensique, assainissement chirurgical et remplacement par fichiers sains."
 )]
 struct Cli {
     /// Dossier local de stockage du coffre de quarantaine XOR et des rapports
@@ -70,32 +87,32 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Ouvre l'application bureau Windows native + le bouclier d'isolation temps-reel (Mode par defaut)
+    /// Ouvre l'application bureau native + le bouclier d'isolation temps-reel (Mode par defaut)
     #[command(visible_alias = "ui")]
     Gui {
-        /// Lettres de lecteurs supplementaires a isoler immediatement au lancement (ex: E)
+        /// Volumes supplementaires a isoler immediatement au lancement (ex: E sous Windows, /media/user/USB sous Linux)
         #[arg(long)]
-        isolate: Vec<char>,
+        isolate: Vec<String>,
     },
     /// Lance uniquement la sentinelle d'isolation et de blocage d'execution en console
     Guard {
-        /// Lettres de lecteurs supplementaires a isoler immediatement (ex: E)
+        /// Volumes supplementaires a isoler immediatement (ex: E ou /media/user/USB)
         #[arg(long)]
-        isolate: Vec<char>,
+        isolate: Vec<String>,
     },
-    /// Liste tous les lecteurs detectes avec leur bus materiel (USB, NVMe, SATA...)
+    /// Liste tous les volumes detectes avec leur bus materiel (USB, SD, NVMe, SATA...)
     Drives,
-    /// Analyse chaque fichier d'un disque ou dossier en profondeur (PE, Floxif, Authenticode, Scripts, LNK, ZIP)
+    /// Analyse chaque fichier d'un disque ou dossier en profondeur (PE, ELF, Floxif, Authenticode, Scripts, LNK, ZIP)
     Scan {
-        /// Chemin du lecteur ou dossier a analyser (ex: E:\)
+        /// Chemin du volume ou dossier a analyser (ex: E:\ ou /media/user/USB)
         path: PathBuf,
-        /// Desactive l'appel complementaire au moteur Microsoft Defender CLI
+        /// Desactive l'appel complementaire au moteur antivirus CLI (Defender / ClamAV)
         #[arg(long)]
         no_defender: bool,
         /// Met automatiquement en quarantaine les fichiers infectes detectes
         #[arg(long)]
         auto_quarantine: bool,
-        /// Tente d'assainir automatiquement les fichiers eligibles (.zip, .lnk, .reg, scripts, ADS, overlay)
+        /// Tente d'assainir automatiquement les fichiers eligibles (.zip, .lnk, .reg, .sh, .desktop, scripts, ADS, overlay)
         #[arg(long)]
         auto_sanitize: bool,
     },
@@ -103,7 +120,7 @@ enum Commands {
     Sanitize {
         path: PathBuf,
     },
-    /// Remplace un fichier corrompu/infecte (ou un ID de quarantaine) par un fichier sain verifie (Donneur local signe ou Microsoft WinGet)
+    /// Remplace un fichier corrompu/infecte (ou un ID de quarantaine) par un fichier sain verifie (Donneur local ou WinGet)
     Replace {
         /// Chemin du fichier corrompu OU identifiant UUID dans le registre de quarantaine
         target: String,
@@ -119,10 +136,7 @@ enum Commands {
 
 fn main() {
     attach_parent_console_if_cli();
-    unsafe {
-        SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
-    }
-    IsolationManager::cleanup_all_srp_policies();
+    setup_signal_handlers();
 
     let cli = Cli::parse();
     let vault = Arc::new(
@@ -135,22 +149,22 @@ fn main() {
     match cli.command.unwrap_or(Commands::Gui { isolate: vec![] }) {
         Commands::Gui { isolate } => {
             let iso_mgr = Arc::new(IsolationManager::new(true));
-            for letter in isolate {
-                let _ = iso_mgr.isolate_drive(letter);
+            for mount in isolate {
+                let _ = iso_mgr.isolate_mount(&mount);
             }
             iso_mgr.start_background_guard();
 
             if let Err(e) = run_native_desktop_gui(iso_mgr, vault) {
                 eprintln!("Erreur application bureau : {e}");
-                IsolationManager::cleanup_all_srp_policies();
+                IsolationManager::cleanup_all_os_locks();
                 std::process::exit(1);
             }
         }
         Commands::Guard { isolate } => {
             let iso_mgr = IsolationManager::new(true);
-            for letter in isolate {
-                if let Err(e) = iso_mgr.isolate_drive(letter) {
-                    eprintln!("Avertissement isolation {letter}: {e}");
+            for mount in isolate {
+                if let Err(e) = iso_mgr.isolate_mount(&mount) {
+                    eprintln!("Avertissement isolation {mount}: {e}");
                 }
             }
             iso_mgr.start_background_guard();
@@ -199,11 +213,10 @@ fn main() {
             auto_sanitize,
         } => {
             let iso_mgr = IsolationManager::new(true);
-            if let Some(first_char) = path.to_string_lossy().chars().next() {
-                if path.to_string_lossy().chars().nth(1) == Some(':')
-                    && !first_char.eq_ignore_ascii_case(&IsolationManager::system_drive_letter())
-                {
-                    let _ = iso_mgr.isolate_drive(first_char);
+            let path_str = path.to_string_lossy();
+            if let Ok(norm) = normalize_mount_id(&path_str) {
+                if !is_protected_system_mount(&norm) {
+                    let _ = iso_mgr.isolate_mount(&norm);
                 }
             }
             iso_mgr.start_background_guard();

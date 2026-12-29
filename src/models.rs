@@ -28,16 +28,28 @@ impl BusKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriveInfo {
-    pub letter: char,
+    /// Universal mount identifier: `"E:\\"` on Windows, `"/media/user/T7_Touch"` on Linux.
+    pub mount_id: String,
     pub root_path: String,
+    /// Underlying device path: `"\\\\.\\E:"` on Windows, `"/dev/sdb1"` on Linux.
+    pub device_node: String,
     pub volume_label: String,
     pub file_system: String,
-    pub drive_type_raw: u32,
     pub bus_kind: BusKind,
     pub total_bytes: u64,
     pub free_bytes: u64,
+    pub is_system_drive: bool,
     pub is_external_candidate: bool,
     pub is_isolated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunningProcessInfo {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub exe_name: String,
+    pub full_image_path: Option<String>,
+    pub command_line: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

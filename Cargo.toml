@@ -1,14 +1,14 @@
 [package]
 name = "usb_fortress"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 authors = ["kfasakin"]
 repository = "https://github.com/kfasakin/usb-fortress"
-description = "Outil Windows natif en Rust pour isoler les supports USB externes, bloquer l'execution de binaires/scripts, analyser et assainir les fichiers infectes."
+description = "Outil natif Windows & Linux en Rust pour isoler les supports USB externes, bloquer l'execution de binaires/scripts, analyser et assainir les fichiers infectes."
 readme = "README.md"
-keywords = ["security", "usb", "antivirus", "forensics", "windows"]
-categories = ["command-line-utilities", "gui", "os::windows-apis"]
+keywords = ["security", "usb", "antivirus", "forensics", "linux"]
+categories = ["command-line-utilities", "gui", "os::windows-apis", "os::unix-apis"]
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
@@ -21,8 +21,14 @@ walkdir = "2.5"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1.10", features = ["v4", "serde"] }
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "system_fonts", "glow", "clipboard", "links"] }
 rfd = "0.18"
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "system_fonts", "glow", "clipboard", "links"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "system_fonts", "glow", "clipboard", "links", "x11", "wayland"] }
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

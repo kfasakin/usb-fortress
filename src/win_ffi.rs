@@ -1,7 +1,8 @@
-use crate::models::{BusKind, DriveInfo, PeVersionMetadata, SignatureStatus};
+use crate::models::{BusKind, DriveInfo, PeVersionMetadata, RunningProcessInfo, SignatureStatus};
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::process::Command;
 use std::ptr::{null, null_mut};
 
 type HANDLE = isize;
@@ -316,7 +317,7 @@ pub fn query_volume_bus_kind(drive_letter: char) -> (BusKind, bool) {
 }
 
 /// Lists all mounted Windows logical drives with hardware bus classification.
-pub fn enumerate_drives(isolated_letters: &[char]) -> Vec<DriveInfo> {
+pub fn enumerate_drives(isolated_mounts: &[String]) -> Vec<DriveInfo> {
     let sys_drive = std::env::var("SystemDrive")
         .ok()
         .and_then(|s| s.chars().next())
@@ -370,31 +371,127 @@ pub fn enumerate_drives(isolated_letters: &[char]) -> Vec<DriveInfo> {
         }
 
         let (bus_kind, hw_removable) = query_volume_bus_kind(letter);
-        let is_external_candidate = letter != sys_drive
+        let is_system_drive = letter == sys_drive;
+        let is_external_candidate = !is_system_drive
             && (drive_type == DRIVE_REMOVABLE
                 || drive_type == DRIVE_CDROM
                 || hw_removable
                 || matches!(bus_kind, BusKind::Usb | BusKind::SdMmc)
                 || (drive_type == DRIVE_FIXED && matches!(bus_kind, BusKind::Usb | BusKind::SdMmc)));
 
-        let is_isolated = isolated_letters
+        let is_isolated = isolated_mounts
             .iter()
-            .any(|c| c.eq_ignore_ascii_case(&letter));
+            .any(|m| m.eq_ignore_ascii_case(&root_path));
 
         result.push(DriveInfo {
-            letter,
+            mount_id: root_path.clone(),
             root_path,
+            device_node: format!(r"\\.\{letter}:"),
             volume_label: wide_to_string(&vol_name),
             file_system: wide_to_string(&fs_name),
-            drive_type_raw: drive_type,
             bus_kind,
             total_bytes,
             free_bytes: total_free,
+            is_system_drive,
             is_external_candidate,
             is_isolated,
         });
     }
     result
+}
+
+fn srp_guid_for_drive(letter: char) -> String {
+    let hex_byte = format!("{:02X}", letter.to_ascii_uppercase() as u8);
+    format!("{{5F555342-464F-5254-5245-5353000000{hex_byte}}}")
+}
+
+/// Applies a Windows Software Restriction Policy (SRP / Safer) disallow rule for the volume path.
+pub fn apply_os_volume_lock(mount_id: &str) -> bool {
+    let Some(letter) = mount_id.chars().next() else {
+        return false;
+    };
+    let letter = letter.to_ascii_uppercase();
+    let guid = srp_guid_for_drive(letter);
+    let base_key = r"HKCU\Software\Policies\Microsoft\Windows\Safer\CodeIdentifiers";
+    let rule_key = format!(r"{base_key}\0\Paths\{guid}");
+    let drive_target = format!(r"{letter}:\");
+
+    let _ = Command::new("reg")
+        .args([
+            "add",
+            base_key,
+            "/v",
+            "TransparentEnabled",
+            "/t",
+            "REG_DWORD",
+            "/d",
+            "1",
+            "/f",
+        ])
+        .output();
+
+    let _ = Command::new("reg")
+        .args([
+            "add",
+            &rule_key,
+            "/v",
+            "Description",
+            "/t",
+            "REG_SZ",
+            "/d",
+            "USB_FORTRESS_ISOLATION_LOCK",
+            "/f",
+        ])
+        .output();
+
+    let _ = Command::new("reg")
+        .args([
+            "add",
+            &rule_key,
+            "/v",
+            "SaferFlags",
+            "/t",
+            "REG_DWORD",
+            "/d",
+            "0",
+            "/f",
+        ])
+        .output();
+
+    Command::new("reg")
+        .args([
+            "add",
+            &rule_key,
+            "/v",
+            "ItemData",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &drive_target,
+            "/f",
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+pub fn remove_os_volume_lock(mount_id: &str) {
+    let Some(letter) = mount_id.chars().next() else {
+        return;
+    };
+    let guid = srp_guid_for_drive(letter.to_ascii_uppercase());
+    let rule_key = format!(
+        r"HKCU\Software\Policies\Microsoft\Windows\Safer\CodeIdentifiers\0\Paths\{guid}"
+    );
+    let _ = Command::new("reg")
+        .args(["delete", &rule_key, "/f"])
+        .output();
+}
+
+pub fn cleanup_all_os_locks() {
+    for b in b'A'..=b'Z' {
+        remove_os_volume_lock(&format!("{}:\\", b as char));
+    }
 }
 
 /// Verifies Windows Authenticode digital signature using native `WinVerifyTrust`.
@@ -613,15 +710,6 @@ pub fn extract_version_info(path: &Path) -> Option<PeVersionMetadata> {
             Some(meta)
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct RunningProcessInfo {
-    pub pid: u32,
-    pub parent_pid: u32,
-    pub exe_name: String,
-    pub full_image_path: Option<String>,
-    pub command_line: Option<String>,
 }
 
 fn query_process_cmdline_and_image(pid: u32) -> (Option<String>, Option<String>) {
