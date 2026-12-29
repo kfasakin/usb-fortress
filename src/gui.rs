@@ -1,8 +1,8 @@
 use crate::analyzer::{scan_directory_with_progress, ScanOptions};
 use crate::isolation::IsolationManager;
 use crate::models::{
-    DriveInfo, DriveScanSummary, FileAnalysisReport, LedgerActionState, QuarantineEntry,
-    ReplaceabilityTier, SignatureStatus, ThreatVerdict,
+    DriveInfo, DriveScanSummary, FileAnalysisReport, IsolationLevel, LedgerActionState,
+    QuarantineEntry, ReplaceabilityTier, SignatureStatus, ThreatVerdict,
 };
 use crate::platform::{av_engine_label, default_scan_hint, is_protected_system_mount, open_in_file_manager};
 use crate::report::export_reports;
@@ -347,7 +347,7 @@ impl FortressDesktopApp {
             report,
             true,
             LedgerActionState::QuarantinedInVault,
-            "Isolé dans le coffre chiffré XOR depuis l'application bureau USB Fortress.".to_string(),
+            "Isolé dans le coffre chiffré AEAD depuis l'application bureau USB Fortress.".to_string(),
         ) {
             Ok(entry) => {
                 if let Ok(mut opt) = self.last_scan.lock() {
@@ -360,7 +360,7 @@ impl FortressDesktopApp {
                     self.selected_scan_path = None;
                 }
                 self.push_toast(
-                    format!("« {} » isolé avec succès dans le coffre XOR.", entry.file_name),
+                    format!("« {} » isolé avec succès dans le coffre chiffré.", entry.file_name),
                     STATUS_SAFE,
                 );
             }
@@ -380,6 +380,11 @@ impl FortressDesktopApp {
         );
 
         let isolated_count = self.cached_drives.iter().filter(|d| d.is_isolated).count();
+        let degraded_count = self
+            .cached_drives
+            .iter()
+            .filter(|d| matches!(d.isolation_level, IsolationLevel::WatchdogOnly(_)))
+            .count();
         let blocked_events = self
             .isolation
             .state
@@ -405,8 +410,14 @@ impl FortressDesktopApp {
                 card_w,
                 "Supports Isolés",
                 &isolated_count.to_string(),
-                "Exécution 100 % bloquée",
-                if isolated_count > 0 {
+                if degraded_count > 0 {
+                    "Dont mode dégradé (sentinelle seule)"
+                } else {
+                    "Verrou OS + sentinelle active"
+                },
+                if degraded_count > 0 {
+                    STATUS_WARN
+                } else if isolated_count > 0 {
                     STATUS_DANGER
                 } else {
                     STATUS_SAFE
@@ -427,7 +438,7 @@ impl FortressDesktopApp {
             kpi_metric_card(
                 ui,
                 card_w,
-                "Inventaire & Coffre XOR",
+                "Inventaire & Coffre Chiffré",
                 &ledger_len.to_string(),
                 "Fichiers suivis / remplacés",
                 STATUS_PURPLE,
@@ -438,13 +449,13 @@ impl FortressDesktopApp {
 
         // Protection Architecture Callout Banner
         let defense_summary = if cfg!(target_os = "linux") {
-            "1. Blocage binaire direct (y compris logiciels embarqués / AppImage sur SSD)  •  \
-             2. Interception <35 ms des scripts & chargeurs (sh, bash, python, node, wine, ld-linux)  •  \
-             3. Remontage noyau noexec (en root) & neutralisation autorun.inf/autorun.sh"
+            "1. Verrouillage noyau noexec (en root) & neutralisation autorun.inf/autorun.sh  •  \
+             2. Surveillance processus & scripts (~35 ms, best-effort : sh, bash, python, node, wine, ld-linux)  •  \
+             3. Mode dégradé signalé explicitement si le verrouillage OS échoue"
         } else {
-            "1. Blocage binaire direct (y compris logiciels embarqués constructeurs ex: Samsung Portable SSD)  •  \
-             2. Interception <35 ms des scripts (PowerShell, CMD, VBS, LNK, Regedit, Rundll32)  •  \
-             3. Verrouillage SRP Windows & neutralisation autorun.inf"
+            "1. Verrouillage SRP Windows & neutralisation autorun.inf  •  \
+             2. Surveillance processus & scripts (~35 ms, best-effort : PowerShell, CMD, VBS, LNK, Regedit, Rundll32)  •  \
+             3. Mode dégradé signalé explicitement si la règle SRP échoue"
         };
         sub_card_frame(with_alpha(ACCENT_CYAN, 95), Color32::from_rgb(13, 25, 46)).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -519,28 +530,40 @@ impl FortressDesktopApp {
                                 });
 
                                 ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    if d.is_isolated {
-                                        status_pill(
-                                            ui,
-                                            "ISOLÉ • TOUTE EXÉCUTION BLOQUÉE",
-                                            STATUS_DANGER,
-                                            true,
-                                        );
-                                    } else if d.is_system_drive {
-                                        let sys_label = if cfg!(target_os = "linux") {
-                                            "Volume Système Linux"
-                                        } else {
-                                            "Système Windows Protégé"
-                                        };
-                                        status_pill(ui, sys_label, STATUS_SAFE, true);
-                                    } else {
-                                        status_pill(
-                                            ui,
-                                            "Exécution Autorisée",
-                                            STATUS_SAFE,
-                                            false,
-                                        );
+                                ui.horizontal_wrapped(|ui| {
+                                    match &d.isolation_level {
+                                        IsolationLevel::OsAndWatchdog => {
+                                            status_pill(
+                                                ui,
+                                                "ISOLÉ • VERROU OS + SENTINELLE",
+                                                STATUS_DANGER,
+                                                true,
+                                            );
+                                        }
+                                        IsolationLevel::WatchdogOnly(_) => {
+                                            status_pill(
+                                                ui,
+                                                "MODE DÉGRADÉ • SENTINELLE SEULE",
+                                                STATUS_WARN,
+                                                true,
+                                            );
+                                        }
+                                        IsolationLevel::NotIsolated if d.is_system_drive => {
+                                            let sys_label = if cfg!(target_os = "linux") {
+                                                "Volume Système Linux"
+                                            } else {
+                                                "Système Windows Protégé"
+                                            };
+                                            status_pill(ui, sys_label, STATUS_SAFE, true);
+                                        }
+                                        IsolationLevel::NotIsolated => {
+                                            status_pill(
+                                                ui,
+                                                "Exécution Autorisée",
+                                                STATUS_SAFE,
+                                                false,
+                                            );
+                                        }
                                     }
                                     ui.label(
                                         RichText::new(format!("• {}", d.file_system))
@@ -548,6 +571,14 @@ impl FortressDesktopApp {
                                             .color(TEXT_MUTED),
                                     );
                                 });
+                                if let IsolationLevel::WatchdogOnly(ref reason) = d.isolation_level {
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(format!("Verrou OS inactif : {reason}"))
+                                            .size(11.0)
+                                            .color(STATUS_WARN),
+                                    );
+                                }
 
                                 ui.add_space(10.0);
                                 let used = d.total_bytes.saturating_sub(d.free_bytes);
@@ -611,18 +642,34 @@ impl FortressDesktopApp {
                                             "Isoler maintenant",
                                             ButtonVariant::CrimsonDanger,
                                         ) {
-                                            if let Err(e) = self.isolation.isolate_mount(&d.mount_id) {
-                                                self.push_toast(e, STATUS_DANGER);
-                                            } else {
-                                                self.cached_drives =
-                                                    self.isolation.get_drives_snapshot();
-                                                self.push_toast(
-                                                    format!(
-                                                        "Volume {} isolé : exécution de programmes et scripts bloquée.",
-                                                        d.mount_id
-                                                    ),
-                                                    STATUS_DANGER,
-                                                );
+                                            match self.isolation.isolate_mount_with_level(&d.mount_id) {
+                                                Ok((_, IsolationLevel::OsAndWatchdog)) => {
+                                                    self.cached_drives =
+                                                        self.isolation.get_drives_snapshot();
+                                                    self.push_toast(
+                                                        format!(
+                                                            "Volume {} isolé (verrouillage OS + sentinelle).",
+                                                            d.mount_id
+                                                        ),
+                                                        STATUS_DANGER,
+                                                    );
+                                                }
+                                                Ok((_, IsolationLevel::WatchdogOnly(reason))) => {
+                                                    self.cached_drives =
+                                                        self.isolation.get_drives_snapshot();
+                                                    self.push_toast(
+                                                        format!(
+                                                            "Mode dégradé sur {} (sentinelle seule) : {reason}",
+                                                            d.mount_id
+                                                        ),
+                                                        STATUS_WARN,
+                                                    );
+                                                }
+                                                Ok((_, IsolationLevel::NotIsolated)) => {
+                                                    self.cached_drives =
+                                                        self.isolation.get_drives_snapshot();
+                                                }
+                                                Err(e) => self.push_toast(e, STATUS_DANGER),
                                             }
                                         }
                                     }
@@ -1146,7 +1193,7 @@ impl FortressDesktopApp {
                             }
                         }
 
-                        if action_button(ui, "Mettre en Quarantaine XOR", ButtonVariant::CrimsonDanger)
+                        if action_button(ui, "Mettre en Quarantaine AEAD", ButtonVariant::CrimsonDanger)
                         {
                             self.quarantine_immediately(rep);
                         }
@@ -1396,14 +1443,14 @@ impl FortressDesktopApp {
     }
 
     // ========================================================================
-    // VIEW 3: COFFRE XOR, LISTE DES FICHIERS SUPPRIMES & REMPLACEMENT SAIN
+    // VIEW 3: COFFRE CHIFFRE AEAD, LISTE DES FICHIERS SUPPRIMES & REMPLACEMENT SAIN
     // ========================================================================
     fn render_vault_and_replacement_view(&mut self, ui: &mut Ui) {
         let egui_ctx = ui.ctx().clone();
         section_heading(
             ui,
             "Liste des Fichiers Isolés / Supprimés, Utilité & Remplacement Sain",
-            "Conserve l'historique complet de chaque fichier supprimé, mis en coffre XOR, assaini ou remplacé — avec son rôle exact et comment le remplacer facilement.",
+            "Conserve l'historique complet de chaque fichier supprimé, mis en coffre chiffré (ChaCha20-Poly1305), assaini ou remplacé — avec son rôle exact et comment le remplacer facilement.",
         );
 
         let all_entries = self.vault.list_entries();
@@ -1416,7 +1463,7 @@ impl FortressDesktopApp {
             );
             for (flt, lbl) in [
                 (VaultFilter::All, "Tout l'inventaire"),
-                (VaultFilter::InVault, "En Coffre XOR"),
+                (VaultFilter::InVault, "En Coffre"),
                 (VaultFilter::Sanitized, "Assainis"),
                 (VaultFilter::Replaced, "Remplacés"),
                 (VaultFilter::DeletedHistory, "Supprimés définitivement"),
@@ -1439,7 +1486,11 @@ impl FortressDesktopApp {
             .into_iter()
             .filter(|e| match self.vault_filter {
                 VaultFilter::All => true,
-                VaultFilter::InVault => e.state == LedgerActionState::QuarantinedInVault,
+                VaultFilter::InVault => matches!(
+                    e.state,
+                    LedgerActionState::QuarantinedInVault
+                        | LedgerActionState::BackedUpOriginalStillPresent
+                ),
                 VaultFilter::Sanitized => e.state == LedgerActionState::SanitizedInPlace,
                 VaultFilter::Replaced => e.state == LedgerActionState::ReplacedWithCleanCopy,
                 VaultFilter::DeletedHistory => e.state == LedgerActionState::PermanentlyDeleted,
@@ -1485,6 +1536,7 @@ impl FortressDesktopApp {
             .show(ui, |ui| {
                 for entry in filtered {
                     let state_col = match entry.state {
+                        LedgerActionState::BackedUpOriginalStillPresent => STATUS_WARN,
                         LedgerActionState::QuarantinedInVault => STATUS_WARN,
                         LedgerActionState::SanitizedInPlace => STATUS_PURPLE,
                         LedgerActionState::ReplacedWithCleanCopy => STATUS_SAFE,
@@ -1659,7 +1711,7 @@ impl FortressDesktopApp {
         section_heading(
             ui,
             "Journal du Bouclier d'Interception Temps-Réel",
-            "Surveillance continue (<35 ms) bloquant tout exécutable, utilitaire embarqué constructeur ou script s'exécutant depuis un support isolé.",
+            "Surveillance périodique (~35 ms, best-effort) en complément du verrouillage OS pour stopper tout exécutable, utilitaire embarqué constructeur ou script lancé depuis un support isolé.",
         );
 
         let events = self
@@ -1844,7 +1896,7 @@ impl FortressDesktopApp {
                 RichText::new(
                     "- Support natif Linux (x86_64, X11 & Wayland) en complément de Windows (x64).\n\
                      - Détection des bus USB/SD/SSD via sysfs sous Linux et IOCTL_STORAGE_QUERY_PROPERTY sous Windows.\n\
-                     - Isolation active Linux : sentinelle /proc (SIGSTOP/SIGKILL < 35 ms), blocage sh/bash/python/wine/ld-linux et remontage noyau noexec en root.\n\
+                     - Isolation active Linux : sentinelle /proc (SIGSTOP/SIGKILL, ~35 ms best-effort), blocage sh/bash/python/wine/ld-linux et remontage noyau noexec en root.\n\
                      - Analyse des binaires ELF Linux (segments W+X, usurpation d'extension, indicateurs LD_PRELOAD/memfd_create) et assainissement chirurgical des scripts .sh / .desktop.\n\
                      - Intégration optionnelle ClamAV (clamscan) sous Linux et Microsoft Defender sous Windows.",
                 )
@@ -2051,7 +2103,7 @@ impl eframe::App for FortressDesktopApp {
                     status_pill(
                         ui,
                         if guard_active {
-                            "Sentinelle Active • Interception Processus & Scripts (35 ms)"
+                            "Sentinelle Active • Surveillance Processus & Scripts (~35 ms, best-effort)"
                         } else {
                             "Sentinelle en Pause"
                         },

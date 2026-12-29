@@ -1,4 +1,7 @@
-use crate::models::{BusKind, DriveInfo, PeVersionMetadata, RunningProcessInfo, SignatureStatus};
+use crate::models::{
+    BusKind, DriveInfo, IsolationLevel, OsLockOutcome, PeVersionMetadata, RunningProcessInfo,
+    SignatureStatus,
+};
 use goblin::pe::PE;
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -262,6 +265,11 @@ pub fn enumerate_drives(isolated_mounts: &[String]) -> Vec<DriveInfo> {
             is_system_drive,
             is_external_candidate,
             is_isolated,
+            isolation_level: if is_isolated {
+                IsolationLevel::OsAndWatchdog
+            } else {
+                IsolationLevel::NotIsolated
+            },
         });
     }
 
@@ -269,19 +277,42 @@ pub fn enumerate_drives(isolated_mounts: &[String]) -> Vec<DriveInfo> {
 }
 
 /// Applies a kernel-level `noexec,nosuid,nodev` remount when running as root (`euid == 0`).
-/// Returns `true` if a remount was executed and should be reversed on unlock/exit.
-pub fn apply_os_volume_lock(mount_id: &str) -> bool {
-    if unsafe { libc::geteuid() } != 0 {
-        return false;
-    }
+/// Distinguishes a pre-existing `noexec` mount (which must never be stripped on unlock)
+/// from a lock applied by USB Fortress or an error.
+pub fn apply_os_volume_lock(mount_id: &str) -> OsLockOutcome {
     if mount_has_noexec(mount_id) {
-        return false;
+        return OsLockOutcome::AlreadyLockedByOs;
     }
-    Command::new("mount")
+    if unsafe { libc::geteuid() } != 0 {
+        return OsLockOutcome::Failed(
+            "Droits root requis pour remonter le volume en noexec".to_string(),
+        );
+    }
+    match Command::new("mount")
         .args(["-o", "remount,noexec,nosuid,nodev", mount_id])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            if mount_has_noexec(mount_id) {
+                OsLockOutcome::LockedByFortress
+            } else {
+                OsLockOutcome::Failed(
+                    "Remontage exécuté mais l'option noexec est absente de /proc/mounts"
+                        .to_string(),
+                )
+            }
+        }
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let msg = if err.is_empty() {
+                format!("code {:?}", out.status.code())
+            } else {
+                err
+            };
+            OsLockOutcome::Failed(format!("Échec mount remount,noexec : {msg}"))
+        }
+        Err(e) => OsLockOutcome::Failed(format!("Impossible de lancer mount : {e}")),
+    }
 }
 
 /// Removes the temporary `noexec` remount lock if we are running as root.
@@ -510,6 +541,24 @@ pub fn clear_hidden_system_readonly_attributes(path: &Path) -> bool {
     let mode = perms.mode();
     perms.set_mode(mode | 0o600);
     fs::set_permissions(path, perms).is_ok()
+}
+
+/// Atomically replaces `dst` with `src` using a single POSIX `rename(2)` syscall,
+/// then fsyncs the parent directory so the directory entry survives sudden power loss.
+pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::rename(src, dst).map_err(|e| {
+        format!(
+            "rename échoué ({} -> {}) : {e}",
+            src.display(),
+            dst.display()
+        )
+    })?;
+    if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
 }
 
 pub fn strip_execute_bits(path: &Path) -> bool {

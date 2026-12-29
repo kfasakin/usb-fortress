@@ -1,4 +1,4 @@
-use crate::models::{BlockedExecutionEvent, DriveInfo};
+use crate::models::{BlockedExecutionEvent, DriveInfo, IsolationLevel, OsLockOutcome};
 use crate::platform::{
     apply_os_volume_lock, cleanup_all_os_locks, clear_hidden_system_readonly_attributes,
     enumerate_drives, is_protected_system_mount, list_running_processes, normalize_mount_id,
@@ -87,6 +87,7 @@ pub struct IsolationState {
     pub isolated_mounts: HashSet<String>,
     pub manually_unlocked_mounts: HashSet<String>,
     pub os_locked_mounts: HashSet<String>,
+    pub mount_isolation_levels: HashMap<String, IsolationLevel>,
     pub neutralized_autoruns: Vec<String>,
     pub blocked_events: Vec<BlockedExecutionEvent>,
 }
@@ -99,6 +100,7 @@ impl Default for IsolationState {
             isolated_mounts: HashSet::new(),
             manually_unlocked_mounts: HashSet::new(),
             os_locked_mounts: HashSet::new(),
+            mount_isolation_levels: HashMap::new(),
             neutralized_autoruns: Vec::new(),
             blocked_events: Vec::new(),
         }
@@ -143,8 +145,29 @@ impl IsolationManager {
         neutralized
     }
 
-    /// Isolates a volume (`"E"`, `"E:\\"` on Windows, `"/media/user/T7"` on Linux).
-    pub fn isolate_mount(&self, raw_mount: &str) -> Result<String, String> {
+    fn map_os_lock_outcome(mount_id: &str, outcome: OsLockOutcome) -> (IsolationLevel, bool) {
+        match outcome {
+            OsLockOutcome::LockedByFortress => (IsolationLevel::OsAndWatchdog, true),
+            OsLockOutcome::AlreadyLockedByOs => (IsolationLevel::OsAndWatchdog, false),
+            OsLockOutcome::Failed(reason) => {
+                eprintln!(
+                    "[BOUCLIER USB FORTRESS] MODE DEGRADE sur {} : verrouillage OS indisponible ({}) — sentinelle seule active.",
+                    mount_id, reason
+                );
+                (IsolationLevel::WatchdogOnly(reason), false)
+            }
+        }
+    }
+
+    /// Isolates a volume using a caller-provided OS lock function (enables failure-path testing).
+    pub fn apply_isolation_with_locker<F>(
+        &self,
+        raw_mount: &str,
+        locker: F,
+    ) -> Result<(String, IsolationLevel), String>
+    where
+        F: FnOnce(&str) -> OsLockOutcome,
+    {
         let mount_id = normalize_mount_id(raw_mount)?;
         if is_protected_system_mount(&mount_id) {
             return Err(format!(
@@ -152,30 +175,53 @@ impl IsolationManager {
             ));
         }
 
-        let os_lock_ok = apply_os_volume_lock(&mount_id);
+        let (level, track_os_unlock) = Self::map_os_lock_outcome(&mount_id, locker(&mount_id));
         let autorun_notes = Self::neutralize_autorun_on_mount(&mount_id);
 
         if let Ok(mut st) = self.state.lock() {
             st.manually_unlocked_mounts.remove(&mount_id);
             st.isolated_mounts.insert(mount_id.clone());
-            if os_lock_ok {
+            if track_os_unlock {
                 st.os_locked_mounts.insert(mount_id.clone());
+            } else {
+                st.os_locked_mounts.remove(&mount_id);
             }
+            st.mount_isolation_levels
+                .insert(mount_id.clone(), level.clone());
             st.neutralized_autoruns.extend(autorun_notes);
         }
-        Ok(mount_id)
+        Ok((mount_id, level))
     }
 
-    /// Unlocks an isolated volume (restores execution rights on that mount for the current session).
+    /// Isolates a volume and returns its effective `IsolationLevel` (`OsAndWatchdog` vs `WatchdogOnly`).
+    pub fn isolate_mount_with_level(
+        &self,
+        raw_mount: &str,
+    ) -> Result<(String, IsolationLevel), String> {
+        self.apply_isolation_with_locker(raw_mount, apply_os_volume_lock)
+    }
+
+    /// Isolates a volume (`"E"`, `"E:\\"` on Windows, `"/media/user/T7"` on Linux).
+    pub fn isolate_mount(&self, raw_mount: &str) -> Result<String, String> {
+        self.isolate_mount_with_level(raw_mount)
+            .map(|(mount_id, _)| mount_id)
+    }
+
+    /// Unlocks an isolated volume (removes the OS lock only if USB Fortress applied it).
     pub fn unlock_mount(&self, raw_mount: &str) {
         let Ok(mount_id) = normalize_mount_id(raw_mount) else {
             return;
         };
-        remove_os_volume_lock(&mount_id);
-        if let Ok(mut st) = self.state.lock() {
+        let should_remove_os_lock = if let Ok(mut st) = self.state.lock() {
             st.isolated_mounts.remove(&mount_id);
-            st.os_locked_mounts.remove(&mount_id);
-            st.manually_unlocked_mounts.insert(mount_id);
+            st.mount_isolation_levels.remove(&mount_id);
+            st.manually_unlocked_mounts.insert(mount_id.clone());
+            st.os_locked_mounts.remove(&mount_id)
+        } else {
+            false
+        };
+        if should_remove_os_lock {
+            remove_os_volume_lock(&mount_id);
         }
     }
 
@@ -189,12 +235,41 @@ impl IsolationManager {
     }
 
     pub fn get_drives_snapshot(&self) -> Vec<DriveInfo> {
-        let isolated: Vec<String> = self
+        let (isolated, levels) = self
             .state
             .lock()
-            .map(|s| s.isolated_mounts.iter().cloned().collect())
+            .map(|s| {
+                (
+                    s.isolated_mounts.iter().cloned().collect::<Vec<_>>(),
+                    s.mount_isolation_levels.clone(),
+                )
+            })
             .unwrap_or_default();
-        enumerate_drives(&isolated)
+
+        let mut drives = enumerate_drives(&isolated);
+        for d in &mut drives {
+            if let Some(level) = levels.get(&d.mount_id).cloned().or_else(|| {
+                let is_win_letter = d.mount_id.as_bytes().get(1) == Some(&b':');
+                if is_win_letter {
+                    levels
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(&d.mount_id))
+                        .map(|(_, v)| v.clone())
+                } else {
+                    None
+                }
+            }) {
+                d.is_isolated = level.is_isolated();
+                d.isolation_level = level;
+            } else if d.is_isolated {
+                d.isolation_level = IsolationLevel::WatchdogOnly(
+                    "État du verrouillage OS non confirmé".to_string(),
+                );
+            } else {
+                d.isolation_level = IsolationLevel::NotIsolated;
+            }
+        }
+        drives
     }
 
     /// Scans mounted volumes once and automatically isolates any external/USB drive
@@ -244,7 +319,8 @@ impl IsolationManager {
         let stop_ref = Arc::clone(&self.stop_flag);
         let self_pid = std::process::id();
 
-        // Thread 1: Ultra-fast Process & Script Execution Interceptor (35ms loop)
+        // Thread 1: Periodic user-space process & script watchdog (~35ms polling, best-effort).
+        // Complements OS-level locks (SRP / noexec); cannot guarantee interception of ultra-short binaries alone.
         thread::spawn(move || {
             let mut recently_logged_pids: HashMap<u32, Instant> = HashMap::new();
 
@@ -344,18 +420,24 @@ impl IsolationManager {
                 }
 
                 for mount_id in newly_detected {
-                    let os_lock_ok = apply_os_volume_lock(&mount_id);
+                    let (level, track_os_unlock) =
+                        Self::map_os_lock_outcome(&mount_id, apply_os_volume_lock(&mount_id));
                     let autorun_notes = Self::neutralize_autorun_on_mount(&mount_id);
                     if let Ok(mut st) = mgr_state.lock() {
                         st.isolated_mounts.insert(mount_id.clone());
-                        if os_lock_ok {
+                        if track_os_unlock {
                             st.os_locked_mounts.insert(mount_id.clone());
+                        } else {
+                            st.os_locked_mounts.remove(&mount_id);
                         }
+                        st.mount_isolation_levels
+                            .insert(mount_id.clone(), level.clone());
                         st.neutralized_autoruns.extend(autorun_notes);
                     }
                     eprintln!(
-                        "[BOUCLIER USB FORTRESS] Nouveau support externe detecte ({}) -> ISOLE AUTOMATIQUEMENT PAR DEFAUT.",
-                        mount_id
+                        "[BOUCLIER USB FORTRESS] Nouveau support externe detecte ({}) -> {}",
+                        mount_id,
+                        level.label_fr()
                     );
                 }
 
@@ -369,7 +451,7 @@ impl IsolationManager {
         let mounts_to_clean: Vec<String> = self
             .state
             .lock()
-            .map(|st| st.os_locked_mounts.iter().cloned().collect())
+            .map(|mut st| st.os_locked_mounts.drain().collect())
             .unwrap_or_default();
         for mount_id in mounts_to_clean {
             remove_os_volume_lock(&mount_id);

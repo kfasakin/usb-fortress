@@ -77,7 +77,7 @@ fn setup_signal_handlers() {
     about = "Outil natif Windows & Linux en Rust : isolation par defaut des supports USB externes, blocage d'execution (programmes, outils SSD embarques, scripts), analyse forensique, assainissement chirurgical et remplacement par fichiers sains."
 )]
 struct Cli {
-    /// Dossier local de stockage du coffre de quarantaine XOR et des rapports
+    /// Dossier local de stockage du coffre de quarantaine chiffré et des rapports
     #[arg(long, default_value = "fortress_data")]
     data_dir: PathBuf,
 
@@ -116,7 +116,7 @@ enum Commands {
         #[arg(long)]
         auto_sanitize: bool,
     },
-    /// Assainit chirurgicalement un fichier specifique (sauvegarde l'original dans le coffre XOR)
+    /// Assainit chirurgicalement un fichier specifique (sauvegarde l'original dans le coffre chiffré)
     Sanitize {
         path: PathBuf,
     },
@@ -177,11 +177,7 @@ fn main() {
                     d.root_path,
                     d.volume_label,
                     d.bus_kind.label_fr(),
-                    if d.is_isolated {
-                        "ISOLE (Toute execution bloquee)"
-                    } else {
-                        "Interne / Autorise"
-                    }
+                    d.isolation_level.label_fr()
                 );
             }
             println!("Surveillance temps-reel en cours (Ctrl+C pour arreter)...");
@@ -306,7 +302,7 @@ fn main() {
                         LedgerActionState::QuarantinedInVault,
                         "Mise en quarantaine automatique pendant le scan CLI.".to_string(),
                     ) {
-                        println!("  => [QUARANTAINE] Isolé en coffre XOR (ID {})", e.id);
+                        println!("  => [QUARANTAINE] Isolé en coffre chiffré AEAD (ID {})", e.id);
                     }
                 }
             }

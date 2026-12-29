@@ -1,4 +1,6 @@
-use crate::models::{DriveInfo, PeVersionMetadata, RunningProcessInfo, SignatureStatus};
+use crate::models::{
+    DriveInfo, OsLockOutcome, PeVersionMetadata, RunningProcessInfo, SignatureStatus,
+};
 use std::path::Path;
 use std::process::Command;
 
@@ -12,7 +14,7 @@ pub fn enumerate_drives(isolated_mounts: &[String]) -> Vec<DriveInfo> {
     os_impl::enumerate_drives(isolated_mounts)
 }
 
-pub fn apply_os_volume_lock(mount_id: &str) -> bool {
+pub fn apply_os_volume_lock(mount_id: &str) -> OsLockOutcome {
     os_impl::apply_os_volume_lock(mount_id)
 }
 
@@ -46,6 +48,10 @@ pub fn is_hidden_or_system(path: &Path) -> bool {
 
 pub fn clear_hidden_system_readonly_attributes(path: &Path) -> bool {
     os_impl::clear_hidden_system_readonly_attributes(path)
+}
+
+pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
+    os_impl::atomic_replace_file(src, dst)
 }
 
 #[cfg(target_os = "linux")]

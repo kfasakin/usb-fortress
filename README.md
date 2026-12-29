@@ -29,7 +29,7 @@ flowchart LR
     ISO --> SCAN["Analyse Statique<br/>- Authenticode & CatRoot (Win)<br/>- PE & ELF (goblin)<br/>- Entropie, Scripts, .LNK, .desktop, .ZIP"]
     SCAN --> SAN["Assainissement<br/>(.ZIP, .LNK, .sh/.desktop/.reg, ADS, Overlay)"]
     SCAN --> REP["Remplacement Sain<br/>(Binaire local verifie ou WinGet)"]
-    SCAN --> VLT["Coffre XOR & Inventaire<br/>(Role du fichier & remplacement)"]
+    SCAN --> VLT["Coffre AEAD & Inventaire<br/>(ChaCha20-Poly1305 & remplacement)"]
 ```
 
 ### 1. Isolation par défaut et blocage d'exécution
@@ -39,11 +39,12 @@ flowchart LR
   - Reconnaît ainsi les SSD NVMe externes branchés en USB (ex. *Samsung T7*) sans toucher aux volumes système/internes.
 - **Blocage des exécutables et des interpréteurs** :
   - Tout processus dont l'image binaire réside sur un volume isolé est immédiatement suspendu puis arrêté (`NtSuspendProcess` + `TerminateProcess` sous Windows, `SIGSTOP` + `SIGKILL` sous Linux) — y compris les logiciels embarqués du fabricant du support.
-  - Tout interpréteur ou chargeur système ciblant un volume isolé est intercepté (< 35 ms) :
+  - Tout interpréteur ou chargeur système ciblant un volume isolé est surveillé par une boucle périodique ~35 ms (*best-effort* en espace utilisateur, en complément du verrouillage OS — ne garantit pas à elle seule l'interception de binaires ultra-brefs) :
     - Windows : `cmd.exe`, `powershell.exe`, `pwsh.exe`, `wscript.exe`, `cscript.exe`, `mshta.exe`, `rundll32.exe`, `regsvr32.exe`, `msiexec.exe`, `regedit.exe`, `python.exe`, etc.
     - Linux : `sh`, `bash`, `dash`, `zsh`, `fish`, `python`, `python3`, `perl`, `ruby`, `php`, `node`, `deno`, `bun`, `pwsh`, `wine`, `wine64`, `java`, `env`, `ld-linux-x86-64.so.2`, `flatpak`.
   - **Windows** : règle temporaire `Safer` (SRP) nettoyée automatiquement à l'arrêt.
   - **Linux** : remontage noyau `mount -o remount,noexec,nosuid,nodev` réversible lorsque le programme tourne en `root`.
+  - Si le verrouillage OS (règle SRP ou remontage `noexec`) échoue, le volume est explicitement affiché en **mode dégradé (sentinelle seule)** avec la raison de l'échec.
   - Neutralisation préventive de `autorun.inf`, `autorun.sh` et `.autorun`.
 
 ### 2. Inspection forensique multi-couches
@@ -60,8 +61,8 @@ Chaque fichier est lu passivement sans exécution :
 | **Moteur AV CLI (option)** | `MpCmdRun.exe -DisableRemediation` (Windows) ou `clamscan` (Linux) | Différencier précisément `HackTool` et `Trojan` / `Worm` |
 
 ### 3. Assainissement chirurgical (« Assainir »)
-Une copie chiffrée en XOR est systématiquement sauvegardée dans `fortress_data/vault/` avant modification :
-- **Archives `.zip`** : reconstruit une archive propre en conservant tous les fichiers sains et en écartant uniquement les exécutables/scripts malveillants.
+Une copie chiffrée authentifiée en **ChaCha20-Poly1305** par blocs (clé CSPRNG 256 bits) est sauvegardée et le registre `quarantine_ledger.json` est persisté de façon atomique (`tmp + sync + MoveFileExW/rename` + `.bak`) avant toute modification ou suppression de l'original :
+- **Archives `.zip`** : mode **fail-closed** — reconstruit une archive propre dans un fichier temporaire validé, et laisse l'archive d'origine intacte dès la moindre erreur de lecture, chiffrement ou compression.
 - **Vers de raccourcis `.lnk`** : met le `.lnk` en coffre et retire les attributs `Hidden + System` du véritable dossier utilisateur pour le rendre à nouveau visible.
 - **Scripts (`.sh`, `.bash`, `.zsh`, `.ps1`, `.bat`, `.vbs`), `.desktop` et `.reg`** : commente les lignes et sections dangereuses sans écraser le reste du fichier.
 - **Flux NTFS ADS & Overlays PE** : supprime les flux alternatifs suspects et tronque les exécutables parasites concaténés en fin de binaire non signé.

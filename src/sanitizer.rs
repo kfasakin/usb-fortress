@@ -8,9 +8,12 @@ use crate::platform::{
     list_alternate_data_streams, remove_alternate_data_stream, trusted_local_donor_dirs,
     verify_authenticode,
 };
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    ChaCha20Poly1305, Key, Nonce,
+};
 use chrono::Utc;
 use goblin::pe::PE;
-use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -20,6 +23,228 @@ use std::sync::Mutex;
 use uuid::Uuid;
 use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
+
+use crate::platform::atomic_replace_file;
+
+const VAULT_CIPHER_V1_XOR: &str = "xor-v1";
+const VAULT_CIPHER_V2_AEAD: &str = "chacha20poly1305-v2";
+const VAULT_V2_MAGIC: &[u8; 8] = b"USBFV2\0\0";
+const VAULT_V2_CHUNK_SIZE: usize = 256 * 1024;
+const VAULT_V2_MAX_CHUNK_SIZE: usize = 16 * 1024 * 1024;
+const AEAD_TAG_LEN: usize = 16;
+
+fn sibling_temp_path(target: &Path, tag: &str) -> PathBuf {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    parent.join(format!(".{fname}.{}.{tag}", Uuid::new_v4()))
+}
+
+/// Replaces `target` with `tmp_source` in a single atomic OS operation
+/// (`MoveFileExW` on Windows, `rename(2)` + parent dir fsync on Linux).
+/// Never removes or renames `target` aside beforehand.
+pub(crate) fn replace_file_atomically(target: &Path, tmp_source: &Path) -> Result<(), String> {
+    if target.is_dir() {
+        let _ = fs::remove_file(tmp_source);
+        return Err(format!(
+            "La cible est un répertoire, remplacement impossible : {}",
+            target.display()
+        ));
+    }
+
+    if let Err(e) = atomic_replace_file(tmp_source, target) {
+        let _ = fs::remove_file(tmp_source);
+        return Err(format!(
+            "Échec du remplacement atomique de {} (fichier d'origine non déplacé) : {e}",
+            target.display()
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub(crate) enum AtomicMirrorError {
+    /// Failed before modifying primary, or primary was rolled back cleanly.
+    RolledBack(String),
+    /// Primary was updated, mirror `.bak` failed, AND rolling back primary ALSO failed:
+    /// primary on disk still contains the new bytes (caller must NOT delete newly written `.quar`).
+    PrimaryRemainsCommitted(String),
+}
+
+impl AtomicMirrorError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            AtomicMirrorError::RolledBack(msg) | AtomicMirrorError::PrimaryRemainsCommitted(msg) => {
+                msg
+            }
+        }
+    }
+}
+
+/// Writes `data` to a synced sibling temporary file and atomically replaces `target`.
+/// When `keep_backup` is true, stages BOTH `target` and `<target>.bak` with the exact same `data`
+/// before swapping, then updates both via `replacer` with explicit rollback distinction.
+fn write_file_atomic_with_replacer<F>(
+    target: &Path,
+    data: &[u8],
+    keep_backup: bool,
+    mut replacer: F,
+) -> Result<(), AtomicMirrorError>
+where
+    F: FnMut(&Path, &Path) -> Result<(), String>,
+{
+    if target.is_dir() {
+        return Err(AtomicMirrorError::RolledBack(format!(
+            "La cible est un répertoire, écriture impossible : {}",
+            target.display()
+        )));
+    }
+
+    if !keep_backup {
+        let tmp = write_temp_file_synced(target, data, "fortress_tmp")
+            .map_err(AtomicMirrorError::RolledBack)?;
+        return replacer(target, &tmp).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            AtomicMirrorError::RolledBack(e)
+        });
+    }
+
+    let fname = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let bak = target.with_file_name(format!("{fname}.bak"));
+    if bak.is_dir() {
+        return Err(AtomicMirrorError::RolledBack(format!(
+            "Le miroir .bak est un répertoire, écriture refusée : {}",
+            bak.display()
+        )));
+    }
+
+    let tmp_primary = write_temp_file_synced(target, data, "fortress_tmp")
+        .map_err(AtomicMirrorError::RolledBack)?;
+    let tmp_bak = match write_temp_file_synced(&bak, data, "fortress_bak_tmp") {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_primary);
+            return Err(AtomicMirrorError::RolledBack(format!(
+                "Impossible de préparer le miroir .bak : {e}"
+            )));
+        }
+    };
+
+    // Step A: Atomically commit primary ledger.
+    if let Err(e) = replacer(target, &tmp_primary) {
+        let _ = fs::remove_file(&tmp_primary);
+        let _ = fs::remove_file(&tmp_bak);
+        return Err(AtomicMirrorError::RolledBack(e));
+    }
+
+    // Step B: Atomically commit synchronized .bak mirror with the exact same bytes.
+    if let Err(step_b_err) = replacer(&bak, &tmp_bak) {
+        let _ = fs::remove_file(&tmp_bak);
+        if bak.is_file() {
+            let rollback_res = copy_to_temp_synced(&bak, target, "fortress_rollback_tmp").and_then(
+                |rb_tmp| {
+                    replacer(target, &rb_tmp).map_err(|e| {
+                        let _ = fs::remove_file(&rb_tmp);
+                        e
+                    })
+                },
+            );
+            return match rollback_res {
+                Ok(()) => Err(AtomicMirrorError::RolledBack(format!(
+                    "Échec synchronisation miroir .bak (registre principal restauré à l'état antérieur) : {step_b_err}"
+                ))),
+                Err(rb_err) => Err(AtomicMirrorError::PrimaryRemainsCommitted(format!(
+                    "Échec synchronisation miroir .bak ({step_b_err}) ET échec du retour arrière du registre principal ({rb_err})"
+                ))),
+            };
+        } else {
+            return match fs::remove_file(target) {
+                Ok(()) => Err(AtomicMirrorError::RolledBack(format!(
+                    "Échec synchronisation miroir .bak initial (registre principal retiré) : {step_b_err}"
+                ))),
+                Err(rb_err) => Err(AtomicMirrorError::PrimaryRemainsCommitted(format!(
+                    "Échec synchronisation miroir .bak initial ({step_b_err}) ET impossible de retirer le registre principal ({rb_err})"
+                ))),
+            };
+        }
+    }
+    Ok(())
+}
+
+fn write_file_atomic(target: &Path, data: &[u8], keep_backup: bool) -> Result<(), String> {
+    write_file_atomic_with_replacer(target, data, keep_backup, replace_file_atomically)
+        .map_err(AtomicMirrorError::into_message)
+}
+
+fn read_up_to(reader: &mut impl Read, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let mut out = vec![0u8; max_bytes];
+    let mut filled = 0usize;
+    while filled < max_bytes {
+        match reader.read(&mut out[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    out.truncate(filled);
+    Ok(out)
+}
+
+fn build_v2_nonce(base_nonce: &[u8; 8], chunk_index: u32) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[..8].copy_from_slice(base_nonce);
+    nonce[8..12].copy_from_slice(&chunk_index.to_le_bytes());
+    nonce
+}
+
+fn build_v2_aad(chunk_index: u32, is_final: u8, plaintext_len: u32) -> [u8; 15] {
+    let mut aad = [0u8; 15];
+    aad[..6].copy_from_slice(b"USBFV2");
+    aad[6..10].copy_from_slice(&chunk_index.to_le_bytes());
+    aad[10] = is_final;
+    aad[11..15].copy_from_slice(&plaintext_len.to_le_bytes());
+    aad
+}
+
+fn write_temp_file_synced(target: &Path, data: &[u8], tag: &str) -> Result<PathBuf, String> {
+    let tmp = sibling_temp_path(target, tag);
+    let mut f = File::create(&tmp)
+        .map_err(|e| format!("Création fichier temporaire impossible ({}) : {e}", tmp.display()))?;
+    if let Err(e) = f.write_all(data).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Erreur écriture/sync fichier temporaire : {e}"));
+    }
+    Ok(tmp)
+}
+
+fn copy_to_temp_synced(src: &Path, dest: &Path, tag: &str) -> Result<PathBuf, String> {
+    let tmp = sibling_temp_path(dest, tag);
+    let copy_res = (|| -> std::io::Result<()> {
+        let mut in_f = File::open(src)?;
+        let mut out_f = File::create(&tmp)?;
+        std::io::copy(&mut in_f, &mut out_f)?;
+        out_f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "Impossible de préparer la copie vérifiée ({}) : {e}",
+            src.display()
+        ));
+    }
+    Ok(tmp)
+}
 
 pub struct VaultManager {
     pub data_dir: PathBuf,
@@ -40,10 +265,83 @@ impl VaultManager {
         fs::create_dir_all(&staging_dir)
             .map_err(|e| format!("Impossible de créer le dossier staging: {e}"))?;
 
-        let entries = if ledger_path.is_file() {
-            let content = fs::read_to_string(&ledger_path).unwrap_or_default();
-            serde_json::from_str::<Vec<QuarantineEntry>>(&content).unwrap_or_default()
+        let backup_path = data_dir.join("quarantine_ledger.json.bak");
+
+        let entries = if ledger_path.exists() {
+            let content = fs::read_to_string(&ledger_path).map_err(|e| {
+                format!(
+                    "Impossible de lire le registre de quarantaine ({}) : {e}",
+                    ledger_path.display()
+                )
+            })?;
+            let parsed = serde_json::from_str::<Vec<QuarantineEntry>>(&content).map_err(|e| {
+                format!(
+                    "Registre de quarantaine corrompu ({}) : {e}. Opération interrompue pour éviter d'écraser l'inventaire.",
+                    ledger_path.display()
+                )
+            })?;
+            // Heal missing or lagging .bak mirror (e.g. interruption between Step A and Step B).
+            let mirror_matches = backup_path.is_file()
+                && fs::read(&backup_path).ok().as_deref() == Some(content.as_bytes());
+            if !mirror_matches {
+                write_file_atomic(&backup_path, content.as_bytes(), false).map_err(|e| {
+                    format!(
+                        "Échec de resynchronisation du miroir .bak ({}) : {e}",
+                        backup_path.display()
+                    )
+                })?;
+            }
+            parsed
+        } else if backup_path.exists() {
+            let bak_content = fs::read_to_string(&backup_path).map_err(|e| {
+                format!(
+                    "Registre principal absent et sauvegarde .bak illisible ({}) : {e}",
+                    backup_path.display()
+                )
+            })?;
+            let recovered =
+                serde_json::from_str::<Vec<QuarantineEntry>>(&bak_content).map_err(|e| {
+                    format!(
+                        "Registre principal absent et sauvegarde .bak corrompue ({}) : {e}",
+                        backup_path.display()
+                    )
+                })?;
+            write_file_atomic(&ledger_path, bak_content.as_bytes(), false).map_err(|e| {
+                format!(
+                    "Échec restauration du registre depuis .bak ({}) : {e}",
+                    ledger_path.display()
+                )
+            })?;
+            recovered
         } else {
+            let has_quar_blobs = fs::read_dir(&vault_dir)
+                .ok()
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok()).any(|e| {
+                        e.path()
+                            .extension()
+                            .and_then(|x| x.to_str())
+                            .map(|x| x.eq_ignore_ascii_case("quar"))
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            let has_ledger_tmp = fs::read_dir(&data_dir)
+                .ok()
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok()).any(|e| {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        name.starts_with(".quarantine_ledger.json.")
+                            && name.contains(".fortress_")
+                    })
+                })
+                .unwrap_or(false);
+            if has_quar_blobs || has_ledger_tmp {
+                return Err(
+                    "Registre de quarantaine absent alors que des fichiers chiffrés (.quar) ou un fichier temporaire de registre existent : démarrage refusé pour éviter de masquer l'inventaire."
+                        .to_string(),
+                );
+            }
             Vec::new()
         };
 
@@ -56,15 +354,22 @@ impl VaultManager {
         })
     }
 
-    pub fn save_ledger(&self) -> Result<(), String> {
+    pub(crate) fn save_ledger_with_replacer<F>(&self, replacer: F) -> Result<(), AtomicMirrorError>
+    where
+        F: FnMut(&Path, &Path) -> Result<(), String>,
+    {
         let entries = self
             .entries
             .lock()
-            .map_err(|_| "Erreur verrouillage du registre".to_string())?;
+            .map_err(|_| AtomicMirrorError::RolledBack("Erreur verrouillage du registre".to_string()))?;
         let json = serde_json::to_string_pretty(&*entries)
-            .map_err(|e| format!("Erreur sérialisation JSON: {e}"))?;
-        fs::write(&self.ledger_path, json)
-            .map_err(|e| format!("Impossible d'enregistrer le registre: {e}"))
+            .map_err(|e| AtomicMirrorError::RolledBack(format!("Erreur sérialisation JSON: {e}")))?;
+        write_file_atomic_with_replacer(&self.ledger_path, json.as_bytes(), true, replacer)
+    }
+
+    pub fn save_ledger(&self) -> Result<(), String> {
+        self.save_ledger_with_replacer(replace_file_atomically)
+            .map_err(|e| format!("Impossible d'enregistrer le registre: {}", e.into_message()))
     }
 
     pub fn list_entries(&self) -> Vec<QuarantineEntry> {
@@ -83,83 +388,271 @@ impl VaultManager {
             .cloned()
     }
 
-    fn generate_xor_key(id: &str) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(id.as_bytes());
-        hasher.update(Utc::now().timestamp_nanos_opt().unwrap_or(0).to_le_bytes());
-        hasher.update(b"USB_FORTRESS_VAULT_KEY_V1");
-        let digest = hasher.finalize();
+    fn generate_csprng_key() -> Result<[u8; 32], String> {
         let mut key = [0u8; 32];
-        key.copy_from_slice(&digest[..32]);
-        key
+        getrandom::getrandom(&mut key)
+            .map_err(|e| format!("Échec génération clé CSPRNG du coffre : {e}"))?;
+        Ok(key)
     }
 
+    fn aead_encrypt_file_v2(src: &Path, dst: &Path, key_bytes: &[u8; 32]) -> Result<u64, String> {
+        let mut base_nonce = [0u8; 8];
+        getrandom::getrandom(&mut base_nonce)
+            .map_err(|e| format!("Échec génération nonce CSPRNG : {e}"))?;
+
+        let mut in_f =
+            File::open(src).map_err(|e| format!("Ouverture impossible ({}) : {e}", src.display()))?;
+        let mut out_f = File::create(dst)
+            .map_err(|e| format!("Création coffre impossible ({}) : {e}", dst.display()))?;
+
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(key_bytes));
+
+        let result = (|| -> Result<u64, String> {
+            out_f
+                .write_all(VAULT_V2_MAGIC)
+                .and_then(|_| out_f.write_all(&base_nonce))
+                .and_then(|_| out_f.write_all(&(VAULT_V2_CHUNK_SIZE as u32).to_le_bytes()))
+                .map_err(|e| format!("Erreur écriture en-tête coffre AEAD : {e}"))?;
+
+            let mut current = read_up_to(&mut in_f, VAULT_V2_CHUNK_SIZE)
+                .map_err(|e| format!("Erreur lecture flux source : {e}"))?;
+            let mut chunk_index: u32 = 0;
+            let mut total: u64 = 0;
+
+            loop {
+                let next = read_up_to(&mut in_f, VAULT_V2_CHUNK_SIZE)
+                    .map_err(|e| format!("Erreur lecture flux source : {e}"))?;
+                let is_final: u8 = if next.is_empty() { 1 } else { 0 };
+                let nonce = build_v2_nonce(&base_nonce, chunk_index);
+                let aad = build_v2_aad(chunk_index, is_final, current.len() as u32);
+                let ct = cipher
+                    .encrypt(
+                        Nonce::from_slice(&nonce),
+                        Payload {
+                            msg: &current,
+                            aad: &aad,
+                        },
+                    )
+                    .map_err(|_| "Erreur chiffrement ChaCha20-Poly1305".to_string())?;
+                let ct_len = u32::try_from(ct.len())
+                    .map_err(|_| "Bloc chiffré trop volumineux".to_string())?;
+
+                out_f
+                    .write_all(&[is_final])
+                    .and_then(|_| out_f.write_all(&ct_len.to_le_bytes()))
+                    .and_then(|_| out_f.write_all(&ct))
+                    .map_err(|e| format!("Erreur écriture bloc coffre AEAD : {e}"))?;
+
+                total = total.saturating_add(current.len() as u64);
+                if is_final == 1 {
+                    break;
+                }
+                chunk_index = chunk_index
+                    .checked_add(1)
+                    .ok_or_else(|| "Fichier trop volumineux (limite d'index AEAD)".to_string())?;
+                current = next;
+            }
+
+            out_f
+                .flush()
+                .map_err(|e| format!("Erreur validation flux coffre: {e}"))?;
+            out_f
+                .sync_all()
+                .map_err(|e| format!("Erreur synchronisation disque coffre: {e}"))?;
+            Ok(total)
+        })();
+
+        if result.is_err() {
+            drop(out_f);
+            let _ = fs::remove_file(dst);
+        }
+        result
+    }
+
+    fn aead_decrypt_file_v2(src: &Path, dst: &Path, key_bytes: &[u8; 32]) -> Result<u64, String> {
+        let mut in_f =
+            File::open(src).map_err(|e| format!("Ouverture coffre impossible ({}) : {e}", src.display()))?;
+        let mut out_f = File::create(dst)
+            .map_err(|e| format!("Création fichier restauré impossible ({}) : {e}", dst.display()))?;
+
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(key_bytes));
+
+        let result = (|| -> Result<u64, String> {
+            let mut header = [0u8; 20];
+            in_f.read_exact(&mut header)
+                .map_err(|e| format!("En-tête coffre AEAD invalide ou tronqué : {e}"))?;
+
+            if &header[..8] != VAULT_V2_MAGIC {
+                return Err("Signature d'en-tête coffre AEAD invalide (USBFV2 attendu).".to_string());
+            }
+            let mut base_nonce = [0u8; 8];
+            base_nonce.copy_from_slice(&header[8..16]);
+            let chunk_size = u32::from_le_bytes([header[16], header[17], header[18], header[19]]) as usize;
+            if chunk_size == 0 || chunk_size > VAULT_V2_MAX_CHUNK_SIZE {
+                return Err("Taille de bloc coffre AEAD invalide.".to_string());
+            }
+
+            let mut chunk_index: u32 = 0;
+            let mut total: u64 = 0;
+
+            loop {
+                let mut frame_hdr = [0u8; 5];
+                in_f.read_exact(&mut frame_hdr).map_err(|e| {
+                    format!("Coffre AEAD tronqué avant le bloc final (bloc #{chunk_index}) : {e}")
+                })?;
+                let is_final = frame_hdr[0];
+                if is_final > 1 {
+                    return Err("Drapeau de fin invalide dans le coffre AEAD.".to_string());
+                }
+                let ct_len = u32::from_le_bytes([
+                    frame_hdr[1],
+                    frame_hdr[2],
+                    frame_hdr[3],
+                    frame_hdr[4],
+                ]) as usize;
+                if ct_len < AEAD_TAG_LEN || ct_len > chunk_size + AEAD_TAG_LEN {
+                    return Err(format!(
+                        "Longueur de bloc AEAD invalide ({ct_len} octets, bloc #{chunk_index})."
+                    ));
+                }
+
+                let mut ct = vec![0u8; ct_len];
+                in_f.read_exact(&mut ct)
+                    .map_err(|e| format!("Bloc AEAD tronqué (#{chunk_index}) : {e}"))?;
+
+                let plaintext_len = (ct_len - AEAD_TAG_LEN) as u32;
+                let nonce = build_v2_nonce(&base_nonce, chunk_index);
+                let aad = build_v2_aad(chunk_index, is_final, plaintext_len);
+                let pt = cipher
+                    .decrypt(
+                        Nonce::from_slice(&nonce),
+                        Payload {
+                            msg: &ct,
+                            aad: &aad,
+                        },
+                    )
+                    .map_err(|_| {
+                        format!(
+                            "Authentification AEAD ChaCha20-Poly1305 échouée (bloc #{chunk_index}) — fichier .quar altéré ou clé invalide."
+                        )
+                    })?;
+
+                out_f
+                    .write_all(&pt)
+                    .map_err(|e| format!("Erreur écriture fichier restauré : {e}"))?;
+                total = total.saturating_add(pt.len() as u64);
+
+                if is_final == 1 {
+                    let mut extra = [0u8; 1];
+                    let extra_read = in_f
+                        .read(&mut extra)
+                        .map_err(|e| format!("Erreur contrôle fin de coffre AEAD : {e}"))?;
+                    if extra_read > 0 {
+                        return Err(
+                            "Données superflues détectées après le bloc final du coffre AEAD."
+                                .to_string(),
+                        );
+                    }
+                    break;
+                }
+                chunk_index = chunk_index
+                    .checked_add(1)
+                    .ok_or_else(|| "Débordement d'index de bloc AEAD.".to_string())?;
+            }
+
+            out_f
+                .flush()
+                .map_err(|e| format!("Erreur validation flux restauré : {e}"))?;
+            out_f
+                .sync_all()
+                .map_err(|e| format!("Erreur synchronisation fichier restauré : {e}"))?;
+            Ok(total)
+        })();
+
+        if result.is_err() {
+            drop(out_f);
+            let _ = fs::remove_file(dst);
+        }
+        result
+    }
+
+    /// Legacy v1 XOR stream decryptor kept exclusively for backwards compatibility.
     fn xor_copy_stream(src: &Path, dst: &Path, key: &[u8]) -> Result<u64, String> {
         let mut in_f =
             File::open(src).map_err(|e| format!("Ouverture impossible ({}) : {e}", src.display()))?;
         let mut out_f = File::create(dst)
             .map_err(|e| format!("Création coffre impossible ({}) : {e}", dst.display()))?;
 
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut offset = 0usize;
-        let mut total = 0u64;
+        let result = (|| -> Result<u64, String> {
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut offset = 0usize;
+            let mut total = 0u64;
 
-        loop {
-            let n = in_f
-                .read(&mut buf)
-                .map_err(|e| format!("Erreur lecture flux: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            for i in 0..n {
-                buf[i] ^= key[(offset + i) % key.len()];
+            loop {
+                let n = in_f
+                    .read(&mut buf)
+                    .map_err(|e| format!("Erreur lecture flux: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                for i in 0..n {
+                    buf[i] ^= key[(offset + i) % key.len()];
+                }
+                out_f
+                    .write_all(&buf[..n])
+                    .map_err(|e| format!("Erreur écriture coffre: {e}"))?;
+                offset = (offset + n) % key.len();
+                total += n as u64;
             }
             out_f
-                .write_all(&buf[..n])
-                .map_err(|e| format!("Erreur écriture coffre: {e}"))?;
-            offset = (offset + n) % key.len();
-            total += n as u64;
+                .flush()
+                .map_err(|e| format!("Erreur validation flux coffre: {e}"))?;
+            out_f
+                .sync_all()
+                .map_err(|e| format!("Erreur synchronisation disque coffre: {e}"))?;
+            Ok(total)
+        })();
+
+        if result.is_err() {
+            drop(out_f);
+            let _ = fs::remove_file(dst);
         }
-        out_f
-            .flush()
-            .map_err(|e| format!("Erreur validation disque coffre: {e}"))?;
-        Ok(total)
+        result
     }
 
-    /// Places a file into the XOR-armored quarantine vault and optionally deletes the original from disk.
-    pub fn quarantine_from_report(
+    /// Two-phase quarantine with injectable replacer & remover for fault-injection tests.
+    /// Phase 1 persists the entry as `BackedUpOriginalStillPresent` when `remove_original` is true.
+    /// Only after Phase 2 confirms original deletion does the state transition to `target_state`.
+    pub(crate) fn quarantine_from_report_with_hooks<R, D>(
         &self,
         report: &FileAnalysisReport,
         remove_original: bool,
-        state: LedgerActionState,
+        target_state: LedgerActionState,
         action_notes_fr: String,
-    ) -> Result<QuarantineEntry, String> {
+        mut replacer: R,
+        mut remove_fn: D,
+    ) -> Result<QuarantineEntry, String>
+    where
+        R: FnMut(&Path, &Path) -> Result<(), String>,
+        D: FnMut(&Path) -> std::io::Result<()>,
+    {
         let src_path = Path::new(&report.path);
         if !src_path.is_file() {
             return Err(format!("Le fichier n'existe plus : {}", report.path));
         }
 
-        let id = Uuid::new_v4().to_string();
-        let key = Self::generate_xor_key(&id);
-        let vault_fname = format!("{id}.quar");
-        let vault_full_path = self.vault_dir.join(&vault_fname);
-
-        let copied_size = Self::xor_copy_stream(src_path, &vault_full_path, &key)?;
         let sha256 = report
             .sha256
             .clone()
             .or_else(|| compute_file_sha256(src_path))
             .unwrap_or_else(|| "inconnu".to_string());
 
-        if remove_original {
-            let _ = clear_hidden_system_readonly_attributes(src_path);
-            fs::remove_file(src_path).map_err(|e| {
-                format!(
-                    "Sauvegardé en coffre mais impossible de supprimer l'original ({}) : {e}",
-                    src_path.display()
-                )
-            })?;
-        }
+        let id = Uuid::new_v4().to_string();
+        let key = Self::generate_csprng_key()?;
+        let vault_fname = format!("{id}.quar");
+        let vault_full_path = self.vault_dir.join(&vault_fname);
+
+        let copied_size = Self::aead_encrypt_file_v2(src_path, &vault_full_path, &key)?;
 
         let primary_reason_fr = report
             .defender_threat_name
@@ -168,38 +661,143 @@ impl VaultManager {
             .or_else(|| report.findings.first().map(|f| f.title.clone()))
             .unwrap_or_else(|| format!("Verdict : {}", report.verdict.label_fr()));
 
+        let initial_state = if remove_original {
+            LedgerActionState::BackedUpOriginalStillPresent
+        } else {
+            target_state.clone()
+        };
+
         let now = Utc::now();
-        let entry = QuarantineEntry {
-            id,
+        let mut entry = QuarantineEntry {
+            id: id.clone(),
             original_path: report.path.clone(),
             file_name: report.file_name.clone(),
             size_bytes: copied_size,
             sha256,
             vault_file_name: Some(vault_fname),
-            xor_key_hex: Some(hex::encode(key)),
+            vault_key_hex: Some(hex::encode(key)),
+            vault_cipher: VAULT_CIPHER_V2_AEAD.to_string(),
             verdict: report.verdict,
             risk_score: report.risk_score,
             primary_reason_fr,
             findings: report.findings.clone(),
             software_info: report.software_info.clone(),
-            state,
+            state: initial_state,
             action_notes_fr,
             replacement_path: None,
             created_at: now,
             updated_at: now,
         };
 
-        if let Ok(mut list) = self.entries.lock() {
+        {
+            let mut list = self.entries.lock().map_err(|_| {
+                let _ = fs::remove_file(&vault_full_path);
+                "Erreur verrouillage du registre".to_string()
+            })?;
             list.insert(0, entry.clone());
         }
-        self.save_ledger()?;
+
+        // Phase 1: persist entry + AEAD key to both primary ledger and .bak mirror.
+        match self.save_ledger_with_replacer(&mut replacer) {
+            Ok(()) => {}
+            Err(AtomicMirrorError::RolledBack(e)) => {
+                if let Ok(mut list) = self.entries.lock() {
+                    list.retain(|item| item.id != id);
+                }
+                let _ = fs::remove_file(&vault_full_path);
+                return Err(format!(
+                    "Échec enregistrement du registre (original préservé intact) : {e}"
+                ));
+            }
+            Err(AtomicMirrorError::PrimaryRemainsCommitted(e)) => {
+                // Keep BOTH the in-memory entry and the `.quar` blob so primary stays consistent
+                // and no key/reference is orphaned.
+                if let Ok(mut list) = self.entries.lock() {
+                    if let Some(item) = list.iter_mut().find(|item| item.id == id) {
+                        item.state = LedgerActionState::BackedUpOriginalStillPresent;
+                        item.action_notes_fr = format!(
+                            "{} (Attention : miroir .bak non synchronisé et retour arrière échoué — copie coffre conservée, original intact)",
+                            item.action_notes_fr
+                        );
+                        item.updated_at = Utc::now();
+                    }
+                }
+                return Err(format!(
+                    "Registre principal écrit mais miroir .bak et retour arrière échoués — copie coffre conservée, original intact : {e}"
+                ));
+            }
+        }
+
+        // Phase 2: remove original ONLY after Phase 1 succeeded, then promote ledger state.
+        if remove_original {
+            let _ = clear_hidden_system_readonly_attributes(src_path);
+            if let Err(e) = remove_fn(src_path) {
+                if let Ok(mut list) = self.entries.lock() {
+                    if let Some(item) = list.iter_mut().find(|item| item.id == id) {
+                        item.state = LedgerActionState::BackedUpOriginalStillPresent;
+                        item.action_notes_fr = format!(
+                            "{} (Attention : original non supprimé du support : {e})",
+                            item.action_notes_fr
+                        );
+                        item.updated_at = Utc::now();
+                    }
+                }
+                let _ = self.save_ledger_with_replacer(&mut replacer);
+                return Err(format!(
+                    "Sauvegardé en coffre mais impossible de supprimer l'original ({}) — statut conservé en 'original toujours présent' : {e}",
+                    src_path.display()
+                ));
+            }
+
+            {
+                let mut list = self
+                    .entries
+                    .lock()
+                    .map_err(|_| "Erreur verrouillage du registre".to_string())?;
+                if let Some(item) = list.iter_mut().find(|item| item.id == id) {
+                    item.state = target_state;
+                    item.updated_at = Utc::now();
+                    entry = item.clone();
+                }
+            }
+            if let Err(e) = self.save_ledger_with_replacer(&mut replacer) {
+                return Err(format!(
+                    "Original supprimé et clé présente en coffre/miroir, mais mise à jour finale du statut échouée : {}",
+                    e.into_message()
+                ));
+            }
+        }
+
         Ok(entry)
     }
 
-    /// Permanently deletes the XOR payload from the vault while keeping the historical audit record
-    /// so the user always retains the inventory of deleted files, their purpose, and how to replace them!
+    /// Places a file into the ChaCha20-Poly1305 AEAD quarantine vault, atomically persists the ledger FIRST,
+    /// and only then optionally removes the original from disk.
+    pub fn quarantine_from_report(
+        &self,
+        report: &FileAnalysisReport,
+        remove_original: bool,
+        state: LedgerActionState,
+        action_notes_fr: String,
+    ) -> Result<QuarantineEntry, String> {
+        self.quarantine_from_report_with_hooks(
+            report,
+            remove_original,
+            state,
+            action_notes_fr,
+            replace_file_atomically,
+            |p| fs::remove_file(p),
+        )
+    }
+
+    /// Permanently deletes the encrypted payload from the vault while keeping the historical audit record
+    /// so the user always retains the inventory of deleted files, their purpose, and how to replace them.
+    /// Persists the updated ledger FIRST; reverts on failure so `.quar` is never orphaned or lost early.
     pub fn delete_vault_payload_permanently(&self, entry_id: &str) -> Result<QuarantineEntry, String> {
-        let updated_entry;
+        let prev_snapshot: QuarantineEntry;
+        let updated_entry: QuarantineEntry;
+        let blob_path: Option<PathBuf>;
+
         {
             let mut list = self
                 .entries
@@ -210,26 +808,48 @@ impl VaultManager {
                 .find(|e| e.id == entry_id)
                 .ok_or_else(|| format!("Entrée introuvable : {entry_id}"))?;
 
-            if let Some(vf) = &item.vault_file_name {
-                let p = self.vault_dir.join(vf);
-                if p.exists() {
-                    fs::remove_file(&p)
-                        .map_err(|e| format!("Erreur suppression du fichier coffre: {e}"))?;
-                }
-            }
+            prev_snapshot = item.clone();
+            blob_path = item.vault_file_name.as_ref().map(|vf| self.vault_dir.join(vf));
+
             item.vault_file_name = None;
-            item.xor_key_hex = None;
+            item.vault_key_hex = None;
             item.state = LedgerActionState::PermanentlyDeleted;
             item.action_notes_fr =
                 "Fichier malveillant supprimé définitivement du coffre (trace conservée dans l'inventaire pour faciliter son remplacement).".to_string();
             item.updated_at = Utc::now();
-            updated_entry = Some(item.clone());
+            updated_entry = item.clone();
         }
-        self.save_ledger()?;
-        updated_entry.ok_or_else(|| "Erreur mise à jour".to_string())
+
+        match self.save_ledger_with_replacer(replace_file_atomically) {
+            Ok(()) => {}
+            Err(AtomicMirrorError::RolledBack(e)) => {
+                if let Ok(mut list) = self.entries.lock() {
+                    if let Some(item) = list.iter_mut().find(|e| e.id == entry_id) {
+                        *item = prev_snapshot;
+                    }
+                }
+                return Err(format!(
+                    "Échec mise à jour du registre (fichier .quar préservé) : {e}"
+                ));
+            }
+            Err(AtomicMirrorError::PrimaryRemainsCommitted(e)) => {
+                return Err(format!(
+                    "Registre principal mis à jour mais miroir .bak et retour arrière échoués (fichier .quar non supprimé) : {e}"
+                ));
+            }
+        }
+
+        if let Some(p) = blob_path {
+            if p.exists() {
+                fs::remove_file(&p)
+                    .map_err(|e| format!("Registre mis à jour mais erreur suppression du fichier coffre: {e}"))?;
+            }
+        }
+        Ok(updated_entry)
     }
 
-    /// Restores a quarantined file from the XOR vault back to a chosen path (or its original path).
+    /// Restores a quarantined file from the encrypted vault (AEAD v2 or legacy XOR v1)
+    /// back to a chosen path (or its original path) after authenticating and verifying SHA-256.
     pub fn restore_from_vault(
         &self,
         entry_id: &str,
@@ -242,9 +862,9 @@ impl VaultManager {
             .vault_file_name
             .ok_or_else(|| "La copie en coffre a déjà été purgée définitivement.".to_string())?;
         let key_hex = entry
-            .xor_key_hex
-            .ok_or_else(|| "Clé XOR manquante pour cette entrée.".to_string())?;
-        let key = hex::decode(key_hex).map_err(|e| format!("Clé XOR invalide: {e}"))?;
+            .vault_key_hex
+            .ok_or_else(|| "Clé de déchiffrement manquante pour cette entrée.".to_string())?;
+        let key = hex::decode(key_hex).map_err(|e| format!("Clé de coffre invalide: {e}"))?;
 
         let vault_file = self.vault_dir.join(vf);
         if !vault_file.is_file() {
@@ -255,10 +875,51 @@ impl VaultManager {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from(&entry.original_path));
         if let Some(parent) = dest.parent() {
-            let _ = fs::create_dir_all(parent);
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "Impossible de créer le dossier de restauration ({}) : {e}",
+                        parent.display()
+                    )
+                })?;
+            }
         }
 
-        Self::xor_copy_stream(&vault_file, &dest, &key)?;
+        let tmp_dest = sibling_temp_path(&dest, "fortress_restore_tmp");
+        match entry.vault_cipher.as_str() {
+            VAULT_CIPHER_V2_AEAD => {
+                let key_arr: [u8; 32] = key.try_into().map_err(|_| {
+                    "Longueur de clé AEAD invalide (32 octets attendus).".to_string()
+                })?;
+                Self::aead_decrypt_file_v2(&vault_file, &tmp_dest, &key_arr)?;
+            }
+            VAULT_CIPHER_V1_XOR => {
+                if key.is_empty() {
+                    return Err("Clé XOR v1 vide.".to_string());
+                }
+                Self::xor_copy_stream(&vault_file, &tmp_dest, &key)?;
+            }
+            other => {
+                return Err(format!("Format de chiffrement coffre non reconnu : {other}"));
+            }
+        }
+
+        if entry.sha256 != "inconnu" {
+            let restored_sha = compute_file_sha256(&tmp_dest);
+            let matches = restored_sha
+                .as_deref()
+                .map(|s| s.eq_ignore_ascii_case(&entry.sha256))
+                .unwrap_or(false);
+            if !matches {
+                let _ = fs::remove_file(&tmp_dest);
+                return Err(format!(
+                    "Contrôle d'intégrité SHA-256 échoué pour « {} » (fichier .quar altéré ou corrompu). Restauration annulée.",
+                    entry.file_name
+                ));
+            }
+        }
+
+        replace_file_atomically(&dest, &tmp_dest)?;
 
         if let Ok(mut list) = self.entries.lock() {
             if let Some(item) = list.iter_mut().find(|e| e.id == entry_id) {
@@ -287,9 +948,27 @@ impl VaultManager {
         }
         self.save_ledger()
     }
+
+    pub fn update_entry_state(
+        &self,
+        entry_id: &str,
+        new_state: LedgerActionState,
+        note: Option<String>,
+    ) -> Result<(), String> {
+        if let Ok(mut list) = self.entries.lock() {
+            if let Some(item) = list.iter_mut().find(|e| e.id == entry_id) {
+                item.state = new_state;
+                if let Some(n) = note {
+                    item.action_notes_fr = n;
+                }
+                item.updated_at = Utc::now();
+            }
+        }
+        self.save_ledger()
+    }
 }
 
-/// Surgically sanitizes ("Assainir") a file in place after backing up the original in the XOR vault!
+/// Surgically sanitizes ("Assainir") a file in place after backing up the original in the encrypted vault!
 /// Handles:
 /// 1. `.lnk` shortcut worms + restores hidden/system user folders
 /// 2. `.zip` archives with mixed clean + infected files (rebuilds clean `.zip` without threats!)
@@ -364,7 +1043,7 @@ pub fn sanitize_file(path: &Path, vault: &VaultManager) -> SanitizeOutcome {
         ) {
             Ok(entry) => {
                 details.push(
-                    "Raccourci piégé .lnk isolé dans le coffre XOR et retiré du support.".to_string(),
+                    "Raccourci piégé .lnk isolé dans le coffre chiffré et retiré du support.".to_string(),
                 );
                 return SanitizeOutcome {
                     success: true,
@@ -407,10 +1086,15 @@ pub fn sanitize_file(path: &Path, vault: &VaultManager) -> SanitizeOutcome {
         if let Ok(entry) = vault.quarantine_from_report(
             &report,
             false,
-            LedgerActionState::SanitizedInPlace,
+            LedgerActionState::BackedUpOriginalStillPresent,
             format!("Double extension corrigée vers {}", stem_path.display()),
         ) {
             if fs::rename(path, &stem_path).is_ok() {
+                let _ = vault.update_entry_state(
+                    &entry.id,
+                    LedgerActionState::SanitizedInPlace,
+                    None,
+                );
                 details.push(format!(
                     "Extension trompeuse retirée : renommé proprement en « {} ».",
                     stem_path.display()
@@ -475,7 +1159,7 @@ pub fn sanitize_file(path: &Path, vault: &VaultManager) -> SanitizeOutcome {
             ) {
                 Ok(entry) => {
                     details.push("Les sections de code binaire de cet exécutable ont été altérées (signature brisée / point d'entrée détourné).".to_string());
-                    details.push("Pour éviter tout crash ou code viral résiduel, l'exécutable corrompu a été isolé dans le coffre XOR.".to_string());
+                    details.push("Pour éviter tout crash ou code viral résiduel, l'exécutable corrompu a été isolé dans le coffre chiffré.".to_string());
                     details.push("Utilisez immédiatement « Remplacer par une version saine » pour déposer un binaire authentique signé à sa place !".to_string());
                     return SanitizeOutcome {
                         success: true,
@@ -552,27 +1236,6 @@ fn sanitize_zip_archive(
         }
     };
 
-    // Backup untouched original .zip into XOR Vault (keep file until rebuild succeeds)
-    let entry = match vault.quarantine_from_report(
-        report,
-        false,
-        LedgerActionState::SanitizedInPlace,
-        "Archive .zip assainie chirurgicalement (éléments malveillants retirés, fichiers sains conservés).".to_string(),
-    ) {
-        Ok(e) => e,
-        Err(e) => {
-            return SanitizeOutcome {
-                success: false,
-                original_path: orig_str,
-                output_path: None,
-                ledger_entry_id: None,
-                summary_fr: format!("Échec de sauvegarde préventive en coffre : {e}"),
-                details_fr: details,
-                recommends_clean_replacement: false,
-            }
-        }
-    };
-
     let reader = Cursor::new(raw);
     let mut archive = match zip::ZipArchive::new(reader) {
         Ok(a) => a,
@@ -581,15 +1244,15 @@ fn sanitize_zip_archive(
                 success: false,
                 original_path: orig_str,
                 output_path: None,
-                ledger_entry_id: Some(entry.id),
-                summary_fr: format!("Structure ZIP invalide : {e}"),
+                ledger_entry_id: None,
+                summary_fr: format!("Structure ZIP invalide (archive d'origine intacte) : {e}"),
                 details_fr: details,
                 recommends_clean_replacement: false,
             }
         }
     };
 
-    let tmp_clean = zip_path.with_extension("zip.fortress_clean_tmp");
+    let tmp_clean = sibling_temp_path(zip_path, "fortress_clean_tmp");
     let out_file = match File::create(&tmp_clean) {
         Ok(f) => f,
         Err(e) => {
@@ -597,8 +1260,10 @@ fn sanitize_zip_archive(
                 success: false,
                 original_path: orig_str,
                 output_path: None,
-                ledger_entry_id: Some(entry.id),
-                summary_fr: format!("Impossible de créer l'archive temporaire : {e}"),
+                ledger_entry_id: None,
+                summary_fr: format!(
+                    "Impossible de créer l'archive temporaire (archive d'origine intacte) : {e}"
+                ),
                 details_fr: details,
                 recommends_clean_replacement: false,
             }
@@ -610,21 +1275,66 @@ fn sanitize_zip_archive(
     let mut kept_count = 0usize;
     let mut removed_names = Vec::new();
 
+    // Fail-closed: ANY read, decryption, unsupported compression, or write error aborts
+    // immediately without touching the original archive.
     for i in 0..archive.len() {
         let mut item = match archive.by_index(i) {
             Ok(it) => it,
-            Err(_) => continue,
+            Err(e) => {
+                drop(writer);
+                let _ = fs::remove_file(&tmp_clean);
+                return SanitizeOutcome {
+                    success: false,
+                    original_path: orig_str,
+                    output_path: None,
+                    ledger_entry_id: None,
+                    summary_fr: format!(
+                        "Assainissement ZIP annulé (entrée #{i} illisible, chiffrée ou non supportée — archive d'origine intacte) : {e}"
+                    ),
+                    details_fr: details,
+                    recommends_clean_replacement: false,
+                };
+            }
         };
         let name = item.name().to_string();
         if item.is_dir() {
-            let _ = writer.add_directory(&name, opts);
+            if let Err(e) = writer.add_directory(&name, opts) {
+                drop(item);
+                drop(writer);
+                let _ = fs::remove_file(&tmp_clean);
+                return SanitizeOutcome {
+                    success: false,
+                    original_path: orig_str,
+                    output_path: None,
+                    ledger_entry_id: None,
+                    summary_fr: format!(
+                        "Assainissement ZIP annulé (erreur création dossier « {name} » — archive d'origine intacte) : {e}"
+                    ),
+                    details_fr: details,
+                    recommends_clean_replacement: false,
+                };
+            }
             continue;
         }
 
         let mut buf = Vec::new();
-        if item.read_to_end(&mut buf).is_err() {
-            continue;
+        if let Err(e) = item.read_to_end(&mut buf) {
+            drop(item);
+            drop(writer);
+            let _ = fs::remove_file(&tmp_clean);
+            return SanitizeOutcome {
+                success: false,
+                original_path: orig_str,
+                output_path: None,
+                ledger_entry_id: None,
+                summary_fr: format!(
+                    "Assainissement ZIP annulé (erreur de lecture/CRC sur « {name} » — archive d'origine intacte) : {e}"
+                ),
+                details_fr: details,
+                recommends_clean_replacement: false,
+            };
         }
+        drop(item);
 
         let lower = name.to_ascii_lowercase();
         let magic = detect_magic_format(&buf);
@@ -665,27 +1375,137 @@ fn sanitize_zip_archive(
 
         if remove_member {
             removed_names.push(name);
-        } else if writer.start_file(&name, opts).is_ok() && writer.write_all(&buf).is_ok() {
+        } else {
+            if let Err(e) = writer
+                .start_file(&name, opts)
+                .and_then(|_| writer.write_all(&buf).map_err(zip::result::ZipError::Io))
+            {
+                drop(writer);
+                let _ = fs::remove_file(&tmp_clean);
+                return SanitizeOutcome {
+                    success: false,
+                    original_path: orig_str,
+                    output_path: None,
+                    ledger_entry_id: None,
+                    summary_fr: format!(
+                        "Assainissement ZIP annulé (erreur d'écriture sur « {name} » — archive d'origine intacte) : {e}"
+                    ),
+                    details_fr: details,
+                    recommends_clean_replacement: false,
+                };
+            }
             kept_count += 1;
         }
     }
 
-    if let Err(e) = writer.finish() {
+    let finished_file = match writer.finish() {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_clean);
+            return SanitizeOutcome {
+                success: false,
+                original_path: orig_str,
+                output_path: None,
+                ledger_entry_id: None,
+                summary_fr: format!(
+                    "Erreur finalisation archive propre (archive d'origine intacte) : {e}"
+                ),
+                details_fr: details,
+                recommends_clean_replacement: false,
+            };
+        }
+    };
+    if let Err(e) = finished_file.sync_all() {
+        drop(finished_file);
         let _ = fs::remove_file(&tmp_clean);
         return SanitizeOutcome {
             success: false,
             original_path: orig_str,
             output_path: None,
-            ledger_entry_id: Some(entry.id),
-            summary_fr: format!("Erreur finalisation archive propre : {e}"),
+            ledger_entry_id: None,
+            summary_fr: format!(
+                "Erreur synchronisation archive propre (archive d'origine intacte) : {e}"
+            ),
+            details_fr: details,
+            recommends_clean_replacement: false,
+        };
+    }
+    drop(finished_file);
+
+    // Re-open and verify the rebuilt archive before modifying vault or original.
+    let verified_ok = File::open(&tmp_clean)
+        .ok()
+        .and_then(|f| zip::ZipArchive::new(f).ok())
+        .map(|mut check_arch| {
+            let mut count = 0usize;
+            for idx in 0..check_arch.len() {
+                match check_arch.by_index(idx) {
+                    Ok(it) => {
+                        if !it.is_dir() {
+                            count += 1;
+                        }
+                    }
+                    Err(_) => return false,
+                }
+            }
+            count == kept_count
+        })
+        .unwrap_or(false);
+    if !verified_ok {
+        let _ = fs::remove_file(&tmp_clean);
+        return SanitizeOutcome {
+            success: false,
+            original_path: orig_str,
+            output_path: None,
+            ledger_entry_id: None,
+            summary_fr:
+                "Vérification de l'archive reconstruite échouée (archive d'origine intacte)."
+                    .to_string(),
             details_fr: details,
             recommends_clean_replacement: false,
         };
     }
 
-    let _ = clear_hidden_system_readonly_attributes(zip_path);
-    let _ = fs::remove_file(zip_path);
-    if let Err(e) = fs::rename(&tmp_clean, zip_path) {
+    if removed_names.is_empty() {
+        let _ = fs::remove_file(&tmp_clean);
+        return SanitizeOutcome {
+            success: false,
+            original_path: orig_str,
+            output_path: None,
+            ledger_entry_id: None,
+            summary_fr:
+                "Aucune entrée malveillante reconnue à retirer — archive d'origine conservée intacte."
+                    .to_string(),
+            details_fr: details,
+            recommends_clean_replacement: false,
+        };
+    }
+
+    // Back up untouched original .zip into vault + persist ledger BEFORE swapping!
+    let entry = match vault.quarantine_from_report(
+        report,
+        false,
+        LedgerActionState::BackedUpOriginalStillPresent,
+        "Archive .zip assainie chirurgicalement (éléments malveillants retirés, fichiers sains conservés).".to_string(),
+    ) {
+        Ok(e) => e,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_clean);
+            return SanitizeOutcome {
+                success: false,
+                original_path: orig_str,
+                output_path: None,
+                ledger_entry_id: None,
+                summary_fr: format!(
+                    "Échec de sauvegarde préventive en coffre (archive d'origine intacte) : {e}"
+                ),
+                details_fr: details,
+                recommends_clean_replacement: false,
+            };
+        }
+    };
+
+    if let Err(e) = replace_file_atomically(zip_path, &tmp_clean) {
         return SanitizeOutcome {
             success: false,
             original_path: orig_str,
@@ -696,6 +1516,8 @@ fn sanitize_zip_archive(
             recommends_clean_replacement: false,
         };
     }
+
+    let _ = vault.update_entry_state(&entry.id, LedgerActionState::SanitizedInPlace, None);
 
     details.push(format!(
         "{} fichier(s) malveillant(s) retiré(s) : {}",
@@ -736,26 +1558,6 @@ fn sanitize_script_or_reg_file(
                 output_path: None,
                 ledger_entry_id: None,
                 summary_fr: format!("Impossible de lire le script : {e}"),
-                details_fr: details,
-                recommends_clean_replacement: false,
-            }
-        }
-    };
-
-    let entry = match vault.quarantine_from_report(
-        report,
-        false,
-        LedgerActionState::SanitizedInPlace,
-        "Script / fichier Registre assaini ligne par ligne.".to_string(),
-    ) {
-        Ok(e) => e,
-        Err(e) => {
-            return SanitizeOutcome {
-                success: false,
-                original_path: orig_str,
-                output_path: None,
-                ledger_entry_id: None,
-                summary_fr: format!("Erreur sauvegarde coffre : {e}"),
                 details_fr: details,
                 recommends_clean_replacement: false,
             }
@@ -834,18 +1636,58 @@ fn sanitize_script_or_reg_file(
     } else {
         sanitized_lines.join("\r\n") + "\r\n"
     };
-    let _ = clear_hidden_system_readonly_attributes(path);
-    if let Err(e) = fs::write(path, final_text.as_bytes()) {
+    let tmp_path = match write_temp_file_synced(path, final_text.as_bytes(), "fortress_script_tmp")
+    {
+        Ok(p) => p,
+        Err(e) => {
+            return SanitizeOutcome {
+                success: false,
+                original_path: orig_str,
+                output_path: None,
+                ledger_entry_id: None,
+                summary_fr: format!(
+                    "Impossible de préparer le fichier assaini (original intact) : {e}"
+                ),
+                details_fr: details,
+                recommends_clean_replacement: false,
+            };
+        }
+    };
+
+    let entry = match vault.quarantine_from_report(
+        report,
+        false,
+        LedgerActionState::BackedUpOriginalStillPresent,
+        "Script / fichier Registre assaini ligne par ligne.".to_string(),
+    ) {
+        Ok(e) => e,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return SanitizeOutcome {
+                success: false,
+                original_path: orig_str,
+                output_path: None,
+                ledger_entry_id: None,
+                summary_fr: format!("Erreur sauvegarde coffre (original intact) : {e}"),
+                details_fr: details,
+                recommends_clean_replacement: false,
+            };
+        }
+    };
+
+    if let Err(e) = replace_file_atomically(path, &tmp_path) {
         return SanitizeOutcome {
             success: false,
             original_path: orig_str,
             output_path: None,
             ledger_entry_id: Some(entry.id),
-            summary_fr: format!("Impossible d'écrire le fichier assaini : {e}"),
+            summary_fr: format!("Impossible d'appliquer le fichier assaini : {e}"),
             details_fr: details,
             recommends_clean_replacement: false,
         };
     }
+
+    let _ = vault.update_entry_state(&entry.id, LedgerActionState::SanitizedInPlace, None);
 
     details.push(format!(
         "{neutralized_count} ligne(s) ou clé(s) dangereuse(s) neutralisée(s) tout en préservant le reste du fichier."
@@ -932,32 +1774,46 @@ fn sanitize_pe_overlay(
         };
     }
 
-    let entry = match vault.quarantine_from_report(
-        report,
-        false,
-        LedgerActionState::SanitizedInPlace,
-        format!(
-            "Overlay exécutable parasite de {} octets retiré de la fin du fichier PE.",
-            data.len() - structural_end
-        ),
-    ) {
-        Ok(e) => e,
+    let stripped_len = data.len() - structural_end;
+    let tmp_path = match write_temp_file_synced(path, &data[..structural_end], "fortress_pe_tmp") {
+        Ok(p) => p,
         Err(e) => {
             return SanitizeOutcome {
                 success: false,
                 original_path: orig_str,
                 output_path: None,
                 ledger_entry_id: None,
-                summary_fr: format!("Erreur sauvegarde coffre : {e}"),
+                summary_fr: format!(
+                    "Erreur préparation PE tronqué (original intact) : {e}"
+                ),
                 details_fr: details,
                 recommends_clean_replacement: true,
-            }
+            };
         }
     };
 
-    let stripped_len = data.len() - structural_end;
-    let _ = clear_hidden_system_readonly_attributes(path);
-    if let Err(e) = fs::write(path, &data[..structural_end]) {
+    let entry = match vault.quarantine_from_report(
+        report,
+        false,
+        LedgerActionState::BackedUpOriginalStillPresent,
+        format!("Overlay exécutable parasite de {stripped_len} octets retiré de la fin du fichier PE."),
+    ) {
+        Ok(e) => e,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return SanitizeOutcome {
+                success: false,
+                original_path: orig_str,
+                output_path: None,
+                ledger_entry_id: None,
+                summary_fr: format!("Erreur sauvegarde coffre (original intact) : {e}"),
+                details_fr: details,
+                recommends_clean_replacement: true,
+            };
+        }
+    };
+
+    if let Err(e) = replace_file_atomically(path, &tmp_path) {
         return SanitizeOutcome {
             success: false,
             original_path: orig_str,
@@ -968,6 +1824,8 @@ fn sanitize_pe_overlay(
             recommends_clean_replacement: true,
         };
     }
+
+    let _ = vault.update_entry_state(&entry.id, LedgerActionState::SanitizedInPlace, None);
 
     details.push(format!(
         "Charge parasite de {stripped_len} octets greffée en fin d'exécutable supprimée avec succès (taille restaurée à {structural_end} octets)."
@@ -984,7 +1842,53 @@ fn sanitize_pe_overlay(
     }
 }
 
+fn stage_and_commit_clean_replacement(
+    clean_src: &Path,
+    dest: &Path,
+    target_path: &Path,
+    deferred_report: Option<&FileAnalysisReport>,
+    existing_entry_id: Option<String>,
+    vault: &VaultManager,
+    note: &str,
+) -> Result<Option<String>, String> {
+    let tmp_clean = copy_to_temp_synced(clean_src, dest, "fortress_replace_tmp")?;
+
+    let entry_id_opt = if existing_entry_id.is_some() {
+        existing_entry_id
+    } else if let Some(rep) = deferred_report {
+        match vault.quarantine_from_report(
+            rep,
+            false,
+            LedgerActionState::BackedUpOriginalStillPresent,
+            "Mis en coffre avant remplacement par une version saine vérifiée.".to_string(),
+        ) {
+            Ok(e) => Some(e.id),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_clean);
+                return Err(format!(
+                    "Mise en coffre impossible (fichier d'origine intact) : {e}"
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    replace_file_atomically(dest, &tmp_clean)?;
+
+    if dest != target_path && target_path.is_file() && deferred_report.is_some() {
+        let _ = clear_hidden_system_readonly_attributes(target_path);
+        let _ = fs::remove_file(target_path);
+    }
+
+    if let Some(ref eid) = entry_id_opt {
+        let _ = vault.mark_entry_replaced(eid, dest, note);
+    }
+    Ok(entry_id_opt)
+}
+
 /// Finds a cryptographically verified clean replacement binary/installer and replaces the corrupted file!
+/// Original file is NEVER removed before a clean donor is verified, staged, backed up, and ledgered.
 /// Strategy order:
 /// 1. User-supplied explicit clean donor file (verified clean + signed/safe first!)
 /// 2. Local trusted installation search (`C:\Program Files`, `C:\Program Files (x86)`) requiring `ValidSigned` Authenticode!
@@ -996,13 +1900,14 @@ pub fn replace_with_clean_file(
 ) -> ReplaceOutcome {
     // Check if caller passed a ledger entry ID or a direct filesystem path
     let existing_entry = vault.get_entry(target_path_or_entry_id);
-    let (target_path, software_info, infected_sha256, mut entry_id_opt) =
+    let (target_path, software_info, infected_sha256, entry_id_opt, deferred_report) =
         if let Some(entry) = existing_entry {
             (
                 PathBuf::from(&entry.original_path),
                 entry.software_info.clone(),
                 Some(entry.sha256.clone()),
                 Some(entry.id.clone()),
+                None,
             )
         } else {
             let p = PathBuf::from(target_path_or_entry_id);
@@ -1028,85 +1933,103 @@ pub fn replace_with_clean_file(
             );
             let sha = rep.sha256.clone();
             let sw = rep.software_info.clone();
-            // Quarantine the corrupted file first before placing the clean replacement!
-            let eid = vault
-                .quarantine_from_report(
-                    &rep,
-                    true,
-                    LedgerActionState::QuarantinedInVault,
-                    "Mis en coffre avant remplacement par une version saine vérifiée.".to_string(),
-                )
-                .ok()
-                .map(|e| e.id);
-            (p, sw, sha, eid)
+            (p, sw, sha, None, Some(rep))
         };
 
     let target_parent = target_path
         .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
     let _ = fs::create_dir_all(&target_parent);
 
-    // Strategy 1: Custom clean file explicitly supplied
+    // Strategy 1: Custom clean file explicitly supplied (validated BEFORE touching original!)
     if let Some(donor) = custom_donor_source {
-        if donor.is_file() {
-            let check = analyze_file(
-                donor,
-                ScanOptions {
-                    use_defender_cli: false,
-                    compute_hashes_for_all: true,
-                    inspect_zip_contents: true,
-                },
-            );
-            if check.verdict == ThreatVerdict::Clean {
-                let same_ext = target_path
-                    .extension()
-                    .and_then(|a| donor.extension().map(|b| a.eq_ignore_ascii_case(b)))
-                    .unwrap_or(false);
-                let dest = if same_ext {
-                    target_path.clone()
-                } else {
-                    target_parent.join(
-                        donor
-                            .file_name()
-                            .unwrap_or_else(|| target_path.file_name().unwrap_or_default()),
-                    )
-                };
-                if fs::copy(donor, &dest).is_ok() {
-                    let note = format!(
-                        "Remplacé par le fichier sain fourni ({})",
-                        donor.display()
-                    );
-                    if let Some(ref eid) = entry_id_opt {
-                        let _ = vault.mark_entry_replaced(eid, &dest, &note);
-                    }
-                    return ReplaceOutcome {
-                        success: true,
-                        target_path: target_path.display().to_string(),
-                        new_clean_path: Some(dest.display().to_string()),
-                        source_used_fr: format!("Fichier sain vérifié ({})", donor.display()),
-                        clean_sha256: check.sha256,
-                        signature_status: Some(check.signature),
-                        ledger_entry_id: entry_id_opt,
-                        summary_fr: "Remplacement réussi par le fichier sain vérifié.".to_string(),
-                    };
-                }
-            } else {
-                return ReplaceOutcome {
-                    success: false,
-                    target_path: target_path.display().to_string(),
-                    new_clean_path: None,
-                    source_used_fr: donor.display().to_string(),
-                    clean_sha256: check.sha256,
-                    signature_status: Some(check.signature),
-                    ledger_entry_id: entry_id_opt,
-                    summary_fr: format!(
-                        "Refus de sécurité : le fichier de remplacement proposé n'est pas sain ({}) !",
-                        check.verdict.label_fr()
-                    ),
-                };
-            }
+        if !donor.is_file() {
+            return ReplaceOutcome {
+                success: false,
+                target_path: target_path.display().to_string(),
+                new_clean_path: None,
+                source_used_fr: donor.display().to_string(),
+                clean_sha256: None,
+                signature_status: None,
+                ledger_entry_id: entry_id_opt,
+                summary_fr: format!(
+                    "Fichier de remplacement introuvable (original intact) : {}",
+                    donor.display()
+                ),
+            };
         }
+        let check = analyze_file(
+            donor,
+            ScanOptions {
+                use_defender_cli: false,
+                compute_hashes_for_all: true,
+                inspect_zip_contents: true,
+            },
+        );
+        if check.verdict != ThreatVerdict::Clean {
+            return ReplaceOutcome {
+                success: false,
+                target_path: target_path.display().to_string(),
+                new_clean_path: None,
+                source_used_fr: donor.display().to_string(),
+                clean_sha256: check.sha256,
+                signature_status: Some(check.signature),
+                ledger_entry_id: entry_id_opt,
+                summary_fr: format!(
+                    "Refus de sécurité : le fichier de remplacement proposé n'est pas sain ({}) — original conservé intact !",
+                    check.verdict.label_fr()
+                ),
+            };
+        }
+        let same_ext = target_path
+            .extension()
+            .and_then(|a| donor.extension().map(|b| a.eq_ignore_ascii_case(b)))
+            .unwrap_or(false);
+        let dest = if same_ext {
+            target_path.clone()
+        } else {
+            target_parent.join(
+                donor
+                    .file_name()
+                    .unwrap_or_else(|| target_path.file_name().unwrap_or_default()),
+            )
+        };
+        let note = format!(
+            "Remplacé par le fichier sain fourni ({})",
+            donor.display()
+        );
+        return match stage_and_commit_clean_replacement(
+            donor,
+            &dest,
+            &target_path,
+            deferred_report.as_ref(),
+            entry_id_opt,
+            vault,
+            &note,
+        ) {
+            Ok(eid) => ReplaceOutcome {
+                success: true,
+                target_path: target_path.display().to_string(),
+                new_clean_path: Some(dest.display().to_string()),
+                source_used_fr: format!("Fichier sain vérifié ({})", donor.display()),
+                clean_sha256: check.sha256,
+                signature_status: Some(check.signature),
+                ledger_entry_id: eid,
+                summary_fr: "Remplacement réussi par le fichier sain vérifié.".to_string(),
+            },
+            Err(e) => ReplaceOutcome {
+                success: false,
+                target_path: target_path.display().to_string(),
+                new_clean_path: None,
+                source_used_fr: donor.display().to_string(),
+                clean_sha256: check.sha256,
+                signature_status: Some(check.signature),
+                ledger_entry_id: None,
+                summary_fr: e,
+            },
+        };
     }
 
     // Strategy 2: Search local trusted directories (`C:\Program Files`, `C:\Program Files (x86)`) for a ValidSigned donor!
@@ -1126,33 +2049,50 @@ pub fn replace_with_clean_file(
                 target_parent.join(clean_local.file_name().unwrap_or_default())
             };
 
-            if fs::copy(&clean_local, &dest).is_ok() {
-                let sha = compute_file_sha256(&dest);
-                let sig = verify_authenticode(&dest);
-                let note = format!(
-                    "Remplacé automatiquement par le binaire local signé Authenticode trouvé dans {}",
-                    clean_local.display()
-                );
-                if let Some(ref eid) = entry_id_opt {
-                    let _ = vault.mark_entry_replaced(eid, &dest, &note);
+            let note = format!(
+                "Remplacé automatiquement par le binaire local signé Authenticode trouvé dans {}",
+                clean_local.display()
+            );
+            return match stage_and_commit_clean_replacement(
+                &clean_local,
+                &dest,
+                &target_path,
+                deferred_report.as_ref(),
+                entry_id_opt,
+                vault,
+                &note,
+            ) {
+                Ok(eid) => {
+                    let sha = compute_file_sha256(&dest);
+                    let sig = verify_authenticode(&dest);
+                    ReplaceOutcome {
+                        success: true,
+                        target_path: target_path.display().to_string(),
+                        new_clean_path: Some(dest.display().to_string()),
+                        source_used_fr: format!(
+                            "Copie locale saine signée Authenticode ({})",
+                            clean_local.display()
+                        ),
+                        clean_sha256: sha,
+                        signature_status: Some(sig),
+                        ledger_entry_id: eid,
+                        summary_fr: format!(
+                            "Fichier corrompu remplacé avec succès par une copie locale saine et signée numériquement ({}) !",
+                            dest.display()
+                        ),
+                    }
                 }
-                return ReplaceOutcome {
-                    success: true,
+                Err(e) => ReplaceOutcome {
+                    success: false,
                     target_path: target_path.display().to_string(),
-                    new_clean_path: Some(dest.display().to_string()),
-                    source_used_fr: format!(
-                        "Copie locale saine signée Authenticode ({})",
-                        clean_local.display()
-                    ),
-                    clean_sha256: sha,
-                    signature_status: Some(sig),
-                    ledger_entry_id: entry_id_opt.take(),
-                    summary_fr: format!(
-                        "Fichier corrompu remplacé avec succès par une copie locale saine et signée numériquement ({}) !",
-                        dest.display()
-                    ),
-                };
-            }
+                    new_clean_path: None,
+                    source_used_fr: clean_local.display().to_string(),
+                    clean_sha256: None,
+                    signature_status: None,
+                    ledger_entry_id: None,
+                    summary_fr: e,
+                },
+            };
         }
     }
 
@@ -1203,29 +2143,45 @@ pub fn replace_with_clean_file(
                         .unwrap_or_else(|| std::ffi::OsStr::new("Official_Clean_Installer.exe")),
                 );
 
-                if fs::copy(&installer_path, &dest).is_ok() {
-                    let _ = fs::remove_dir_all(&dl_folder);
-                    let note = format!(
-                        "Téléchargé officiellement et vérifié via Microsoft WinGet ({winget_id}) -> {}",
-                        dest.display()
-                    );
-                    if let Some(ref eid) = entry_id_opt {
-                        let _ = vault.mark_entry_replaced(eid, &dest, &note);
-                    }
-                    return ReplaceOutcome {
+                let note = format!(
+                    "Téléchargé officiellement et vérifié via Microsoft WinGet ({winget_id}) -> {}",
+                    dest.display()
+                );
+                let commit_res = stage_and_commit_clean_replacement(
+                    &installer_path,
+                    &dest,
+                    &target_path,
+                    deferred_report.as_ref(),
+                    entry_id_opt,
+                    vault,
+                    &note,
+                );
+                let _ = fs::remove_dir_all(&dl_folder);
+                return match commit_res {
+                    Ok(eid) => ReplaceOutcome {
                         success: true,
                         target_path: target_path.display().to_string(),
                         new_clean_path: Some(dest.display().to_string()),
                         source_used_fr: format!("Dépôt officiel Microsoft WinGet ({winget_id})"),
                         clean_sha256: sha,
                         signature_status: Some(sig),
-                        ledger_entry_id: entry_id_opt,
+                        ledger_entry_id: eid,
                         summary_fr: format!(
                             "Installateur officiel sain téléchargé et vérifié via WinGet ({winget_id}) déposé dans {} !",
                             dest.display()
                         ),
-                    };
-                }
+                    },
+                    Err(e) => ReplaceOutcome {
+                        success: false,
+                        target_path: target_path.display().to_string(),
+                        new_clean_path: None,
+                        source_used_fr: format!("Dépôt officiel Microsoft WinGet ({winget_id})"),
+                        clean_sha256: sha,
+                        signature_status: Some(sig),
+                        ledger_entry_id: None,
+                        summary_fr: e,
+                    },
+                };
             } else {
                 let stderr = String::from_utf8_lossy(&res.stderr);
                 let _ = fs::remove_dir_all(&dl_folder);

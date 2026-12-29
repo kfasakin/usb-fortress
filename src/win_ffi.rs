@@ -1,4 +1,7 @@
-use crate::models::{BusKind, DriveInfo, PeVersionMetadata, RunningProcessInfo, SignatureStatus};
+use crate::models::{
+    BusKind, DriveInfo, IsolationLevel, OsLockOutcome, PeVersionMetadata, RunningProcessInfo,
+    SignatureStatus,
+};
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
@@ -172,6 +175,11 @@ extern "system" {
     fn GetFileAttributesW(lp_file_name: LPCWSTR) -> DWORD;
     fn SetFileAttributesW(lp_file_name: LPCWSTR, dw_file_attributes: DWORD) -> BOOL;
     fn DeleteFileW(lp_file_name: LPCWSTR) -> BOOL;
+    fn MoveFileExW(
+        lp_existing_file_name: LPCWSTR,
+        lp_new_file_name: LPCWSTR,
+        dw_flags: DWORD,
+    ) -> BOOL;
 
     fn FindFirstStreamW(
         lp_file_name: LPCWSTR,
@@ -247,6 +255,37 @@ extern "system" {
 
 pub fn to_wide_null<S: AsRef<std::ffi::OsStr>>(s: S) -> Vec<u16> {
     s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Atomically replaces `dst` with `src` in a single OS call (`MoveFileExW`).
+/// Uses `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` so `dst` is never absent
+/// between two renames. On failure, `dst` stays untouched.
+pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
+    const MOVEFILE_REPLACE_EXISTING: DWORD = 0x1;
+    const MOVEFILE_WRITE_THROUGH: DWORD = 0x8;
+
+    if dst.exists() {
+        let _ = clear_hidden_system_readonly_attributes(dst);
+    }
+    let src_w = to_wide_null(src.as_os_str());
+    let dst_w = to_wide_null(dst.as_os_str());
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        let err = std::io::Error::last_os_error();
+        Err(format!(
+            "MoveFileExW échoué ({} -> {}) : {err}",
+            src.display(),
+            dst.display()
+        ))
+    }
 }
 
 fn wide_to_string(buf: &[u16]) -> String {
@@ -395,6 +434,11 @@ pub fn enumerate_drives(isolated_mounts: &[String]) -> Vec<DriveInfo> {
             is_system_drive,
             is_external_candidate,
             is_isolated,
+            isolation_level: if is_isolated {
+                IsolationLevel::OsAndWatchdog
+            } else {
+                IsolationLevel::NotIsolated
+            },
         });
     }
     result
@@ -406,9 +450,10 @@ fn srp_guid_for_drive(letter: char) -> String {
 }
 
 /// Applies a Windows Software Restriction Policy (SRP / Safer) disallow rule for the volume path.
-pub fn apply_os_volume_lock(mount_id: &str) -> bool {
+/// Verifies every `reg add` call and cleans up partial rules on any failure.
+pub fn apply_os_volume_lock(mount_id: &str) -> OsLockOutcome {
     let Some(letter) = mount_id.chars().next() else {
-        return false;
+        return OsLockOutcome::Failed("Lettre de lecteur invalide".to_string());
     };
     let letter = letter.to_ascii_uppercase();
     let guid = srp_guid_for_drive(letter);
@@ -416,8 +461,34 @@ pub fn apply_os_volume_lock(mount_id: &str) -> bool {
     let rule_key = format!(r"{base_key}\0\Paths\{guid}");
     let drive_target = format!(r"{letter}:\");
 
-    let _ = Command::new("reg")
-        .args([
+    let run_reg = |step: &str, args: &[&str]| -> Result<(), OsLockOutcome> {
+        match Command::new("reg").args(args).output() {
+            Ok(out) if out.status.success() => Ok(()),
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let detail = if err.is_empty() {
+                    String::from_utf8_lossy(&out.stdout).trim().to_string()
+                } else {
+                    err
+                };
+                let msg = if detail.is_empty() {
+                    format!("code {:?}", out.status.code())
+                } else {
+                    detail
+                };
+                Err(OsLockOutcome::Failed(format!(
+                    "Règle SRP Windows refusée ({step}) : {msg}"
+                )))
+            }
+            Err(e) => Err(OsLockOutcome::Failed(format!(
+                "Règle SRP Windows refusée ({step}) : {e}"
+            ))),
+        }
+    };
+
+    if let Err(err) = run_reg(
+        "TransparentEnabled",
+        &[
             "add",
             base_key,
             "/v",
@@ -427,11 +498,15 @@ pub fn apply_os_volume_lock(mount_id: &str) -> bool {
             "/d",
             "1",
             "/f",
-        ])
-        .output();
+        ],
+    ) {
+        remove_os_volume_lock(mount_id);
+        return err;
+    }
 
-    let _ = Command::new("reg")
-        .args([
+    if let Err(err) = run_reg(
+        "Description",
+        &[
             "add",
             &rule_key,
             "/v",
@@ -441,11 +516,15 @@ pub fn apply_os_volume_lock(mount_id: &str) -> bool {
             "/d",
             "USB_FORTRESS_ISOLATION_LOCK",
             "/f",
-        ])
-        .output();
+        ],
+    ) {
+        remove_os_volume_lock(mount_id);
+        return err;
+    }
 
-    let _ = Command::new("reg")
-        .args([
+    if let Err(err) = run_reg(
+        "SaferFlags",
+        &[
             "add",
             &rule_key,
             "/v",
@@ -455,11 +534,15 @@ pub fn apply_os_volume_lock(mount_id: &str) -> bool {
             "/d",
             "0",
             "/f",
-        ])
-        .output();
+        ],
+    ) {
+        remove_os_volume_lock(mount_id);
+        return err;
+    }
 
-    Command::new("reg")
-        .args([
+    if let Err(err) = run_reg(
+        "ItemData",
+        &[
             "add",
             &rule_key,
             "/v",
@@ -469,10 +552,13 @@ pub fn apply_os_volume_lock(mount_id: &str) -> bool {
             "/d",
             &drive_target,
             "/f",
-        ])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+        ],
+    ) {
+        remove_os_volume_lock(mount_id);
+        return err;
+    }
+
+    OsLockOutcome::LockedByFortress
 }
 
 pub fn remove_os_volume_lock(mount_id: &str) {

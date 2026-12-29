@@ -26,6 +26,38 @@ impl BusKind {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OsLockOutcome {
+    LockedByFortress,
+    AlreadyLockedByOs,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IsolationLevel {
+    NotIsolated,
+    OsAndWatchdog,
+    WatchdogOnly(String),
+}
+
+impl IsolationLevel {
+    pub fn is_isolated(&self) -> bool {
+        !matches!(self, IsolationLevel::NotIsolated)
+    }
+
+    pub fn label_fr(&self) -> String {
+        match self {
+            IsolationLevel::NotIsolated => "Exécution autorisée".to_string(),
+            IsolationLevel::OsAndWatchdog => {
+                "Isolé (Verrouillage OS + Sentinelle)".to_string()
+            }
+            IsolationLevel::WatchdogOnly(reason) => {
+                format!("Mode dégradé : Sentinelle seule ({reason})")
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriveInfo {
     /// Universal mount identifier: `"E:\\"` on Windows, `"/media/user/T7_Touch"` on Linux.
@@ -41,6 +73,7 @@ pub struct DriveInfo {
     pub is_system_drive: bool,
     pub is_external_candidate: bool,
     pub is_isolated: bool,
+    pub isolation_level: IsolationLevel,
 }
 
 #[derive(Debug, Clone)]
@@ -222,6 +255,7 @@ pub struct FileAnalysisReport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LedgerActionState {
+    BackedUpOriginalStillPresent,
     QuarantinedInVault,
     SanitizedInPlace,
     ReplacedWithCleanCopy,
@@ -232,7 +266,12 @@ pub enum LedgerActionState {
 impl LedgerActionState {
     pub fn label_fr(&self) -> &'static str {
         match self {
-            LedgerActionState::QuarantinedInVault => "Isolé dans le coffre de quarantaine (XOR)",
+            LedgerActionState::BackedUpOriginalStillPresent => {
+                "Sauvegardé en coffre (original toujours présent à son emplacement)"
+            }
+            LedgerActionState::QuarantinedInVault => {
+                "Isolé dans le coffre chiffré (ChaCha20-Poly1305)"
+            }
             LedgerActionState::SanitizedInPlace => "Assaini chirurgicalement (sauvegarde en coffre)",
             LedgerActionState::ReplacedWithCleanCopy => {
                 "Remplacé par une version saine vérifiée (original en coffre)"
@@ -243,6 +282,10 @@ impl LedgerActionState {
     }
 }
 
+fn default_vault_cipher_v1() -> String {
+    "xor-v1".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuarantineEntry {
     pub id: String,
@@ -251,7 +294,10 @@ pub struct QuarantineEntry {
     pub size_bytes: u64,
     pub sha256: String,
     pub vault_file_name: Option<String>,
-    pub xor_key_hex: Option<String>,
+    #[serde(alias = "xor_key_hex")]
+    pub vault_key_hex: Option<String>,
+    #[serde(default = "default_vault_cipher_v1")]
+    pub vault_cipher: String,
     pub verdict: ThreatVerdict,
     pub risk_score: u32,
     pub primary_reason_fr: String,
